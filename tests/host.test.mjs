@@ -1,0 +1,897 @@
+/**
+ * Host-half tests for dsh-skill-manager.
+ *
+ * Run: node --test tests/host.test.mjs
+ *
+ * Covers the classification/layout helpers, the real archive → restore → delete
+ * flow against a temporary skill root, and the session-log statistics engine
+ * (multi-frame zstd, plain JSONL, failure pairing, cache aggregation).
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, mkdir, lstat, readFile, stat, symlink, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+
+const scratch = await mkdtemp(join(tmpdir(), 'skm-host-'))
+process.env.LOCALAPPDATA = join(scratch, 'localappdata')
+process.env.DSH_HOME = join(scratch, 'dsh')
+
+const { __test, apply } = await import('../index.js')
+
+const {
+  categoryOf,
+  describeLayout,
+  isArchivable,
+  parseFrontmatter,
+  uniqueArchiveName,
+  normalizeState,
+  normalizeConfig,
+  normalizeStats,
+  listArchived,
+  actionArchive,
+  actionRestore,
+  actionDelete,
+  loadState,
+  saveState,
+  stateFile,
+  listSessionLogs,
+  scanSessionLog,
+  aggregateStats,
+  GIT_CANDIDATES,
+  createGitToolkit,
+  summarizeChanges,
+  parseCommits,
+  fsHistory,
+  gitHistoryFor,
+  buildSkillHistory,
+  sourceKindOf,
+  packageNameFromPath,
+  rootHint,
+  describeSourceInfo,
+  sourceInfoForArchive,
+} = __test
+
+/* ------------------------------------------------------------------------- */
+/* categories                                                                */
+/* ------------------------------------------------------------------------- */
+
+/** The real catalog names on this machine, checked against the category rules. */
+const EXPECTED_CATEGORIES = {
+  'abaqus-compute': 'compute',
+  'matlab-compute': 'compute',
+  'sympy-compute': 'compute',
+  'matlab-plotting': 'visual',
+  'scientific-plotting': 'visual',
+  'image-understanding': 'visual',
+  'photo-knowledge-base': 'visual',
+  'yanhekt-video-download': 'visual',
+  'elasticity-homework': 'study',
+  'mechmath-homework': 'study',
+  'thermo-homework': 'study',
+  'concept-teaching': 'study',
+  'physics-math-solving': 'study',
+  'physics-formula-reference': 'study',
+  'problem-solving-discipline': 'study',
+  'computation-verification': 'study',
+  'zotero-cli': 'research',
+  'zotero-library-hygiene': 'research',
+  'zotero-noteexpress': 'research',
+  'experiment-data-processing': 'research',
+  'research-workspace-scaffold': 'research',
+  'literature-research-writing': 'research',
+  'academic-presentation': 'writing',
+  'lab-report-writing': 'writing',
+  'office': 'writing',
+  'office-docx': 'writing',
+  'office-pptx': 'writing',
+  'office-xlsx': 'writing',
+  'wps-office': 'writing',
+  'agent-browser': 'web',
+  'browser-skill': 'web',
+  'dsh-browser': 'web',
+  'web-research-discipline': 'web',
+  'web-research-fanout': 'web',
+  'dsh-web-search-pro': 'web',
+  'dsh-doc': 'system',
+  'dsh-extensions': 'system',
+  'dsh-plugin-authoring': 'system',
+  'dsh-version-update': 'system',
+  'find-skills': 'system',
+  'official-plugins': 'system',
+  'personalized-pages': 'system',
+  'vibe': 'system',
+  'diagnose-windows-sandbox-acl': 'system',
+  'file-organization': 'files',
+}
+
+test('categories cover the real skill names', () => {
+  for (const [skillName, expected] of Object.entries(EXPECTED_CATEGORIES)) {
+    const actual = categoryOf({ name: skillName, description: '', whenToUse: '' })
+    assert.equal(actual, expected, `${skillName} should be ${expected}, got ${actual}`)
+  }
+})
+
+test('frontmatter category overrides the heuristic', () => {
+  assert.equal(categoryOf({ name: 'anything' }, { category: 'study' }), 'study')
+  assert.equal(categoryOf({ name: 'anything' }, { category: '课程' }), 'study')
+  assert.equal(categoryOf({ name: 'anything' }, { category: 'nonsense' }), 'other')
+})
+
+test('category falls back to description prose, then other', () => {
+  assert.equal(categoryOf({ name: 'unknown-thing', description: '整理目录与批量命名', whenToUse: '' }), 'files')
+  assert.equal(categoryOf({ name: 'unknown-thing', description: 'no keywords here', whenToUse: '' }), 'other')
+})
+
+/* ------------------------------------------------------------------------- */
+/* layouts, frontmatter, state                                               */
+/* ------------------------------------------------------------------------- */
+
+test('layout detection: bundle, flat file, virtual', () => {
+  const bundle = describeLayout('D:\\dsh\\skills\\abaqus-compute\\SKILL.md')
+  assert.deepEqual(bundle, {
+    kind: 'bundle',
+    file: 'D:\\dsh\\skills\\abaqus-compute\\SKILL.md',
+    directory: 'D:\\dsh\\skills\\abaqus-compute',
+    root: 'D:\\dsh\\skills',
+  })
+  const flat = describeLayout('D:\\dsh\\skills\\flat-skill.md')
+  assert.equal(flat.kind, 'flat')
+  assert.equal(flat.root, 'D:\\dsh\\skills')
+  assert.equal(describeLayout(''), undefined)
+  assert.equal(describeLayout('relative/SKILL.md'), undefined)
+})
+
+test('archivable only for filesystem sources outside node_modules', () => {
+  const userLayout = describeLayout('D:\\dsh\\skills\\demo\\SKILL.md')
+  assert.equal(isArchivable({ source: 'user-dsh' }, userLayout), true)
+  assert.equal(isArchivable({ source: 'project-dsh' }, userLayout), true)
+  assert.equal(isArchivable({ source: 'runtime' }, userLayout), false)
+  assert.equal(isArchivable({ source: 'bundled' }, userLayout), false)
+  const packaged = describeLayout('D:\\dsh\\node_modules\\@deepseek-ai\\pkg\\skills\\dsh-doc\\SKILL.md')
+  assert.equal(isArchivable({ source: 'custom' }, packaged), false)
+  assert.equal(isArchivable({ source: 'user-dsh' }, undefined), false)
+})
+
+test('frontmatter reader tolerates real skill files', () => {
+  const parsed = parseFrontmatter([
+    '---',
+    'name: demo-skill',
+    'description: "A demo: with a colon"',
+    'whenToUse: |',
+    '  Use it when',
+    '  testing.',
+    'category: study',
+    '---',
+    '',
+    '# Body',
+  ].join('\n'))
+  assert.equal(parsed.name, 'demo-skill')
+  assert.equal(parsed.description, 'A demo: with a colon')
+  assert.equal(parsed.whenToUse, 'Use it when testing.')
+  assert.equal(parsed.category, 'study')
+  assert.deepEqual(parseFrontmatter('no frontmatter'), {})
+})
+
+test('uniqueArchiveName keeps the .md extension', () => {
+  assert.equal(uniqueArchiveName('demo', 0), 'demo')
+  assert.match(uniqueArchiveName('demo.md', 1), /^demo--\d{8}\d{6}-1\.md$/)
+  assert.match(uniqueArchiveName('demo', 2), /^demo--\d{8}\d{6}-2$/)
+})
+
+test('normalizeConfig clamps loader values', () => {
+  const config = normalizeConfig({ catalogCacheTtlMs: -5, maxAgents: 999, snapshotTimeoutMs: 1000, statsMaxAgeMs: 0 })
+  assert.equal(config.catalogCacheTtlMs, 1500)
+  assert.equal(config.maxAgents, 64)
+  assert.equal(config.snapshotTimeoutMs, 1000)
+  assert.equal(config.statsMaxAgeMs, 15000)
+})
+
+test('state round-trips archive records and the statistics cache', async () => {
+  const file = stateFile()
+  const state = normalizeState({
+    roots: [{ path: join(scratch, 'skills'), source: 'user-dsh' }],
+    archive: [{
+      id: 'a1',
+      name: 'demo',
+      description: 'Demo',
+      source: 'user-dsh',
+      kind: 'bundle',
+      root: join(scratch, 'skills'),
+      path: join(scratch, 'skills', 'demo', 'SKILL.md'),
+      archivePath: join(scratch, 'skills', '_archived', 'demo'),
+      restoreTo: join(scratch, 'skills', 'demo'),
+      linkedFrom: [],
+      archivedAt: 1000,
+      size: 10,
+    }],
+    stats: {
+      version: 2,
+      root: 'D:\\sessions',
+      scannedAt: 5000,
+      elapsedMs: 12,
+      files: {
+        'D:\\sessions\\ws\\s\\session.v4.jsonl.zstd': {
+          size: 100,
+          mtimeMs: 200,
+          bytes: 400,
+          frames: 3,
+          sessionId: 's-1',
+          cwd: 'D:\\proj',
+          title: 'Demo session',
+          skills: {
+            demo: { calls: 2, user: 1, failed: 0, firstAt: 10, lastAt: 20, days: { '2026-12-01': 3 } },
+          },
+          recent: [{ n: 'demo', t: 20, s: 'model', f: false }],
+        },
+      },
+    },
+  })
+  await saveState(state)
+  assert.ok(existsSync(file))
+  const loaded = await loadState()
+  assert.equal(loaded.error, null)
+  assert.equal(loaded.state.archive.length, 1)
+  assert.equal(loaded.state.archive[0].linkedFrom.length, 0)
+  assert.equal(loaded.state.stats.scannedAt, 5000)
+  const record = loaded.state.stats.files['D:\\sessions\\ws\\s\\session.v4.jsonl.zstd']
+  assert.equal(record.skills.demo.calls, 2)
+  assert.equal(record.skills.demo.user, 1)
+  assert.equal(record.title, 'Demo session')
+  assert.equal(normalizeStats({ version: 99 }).files !== undefined, true)
+  // A cache from an older schema is dropped, forcing one full rescan.
+  assert.deepEqual(normalizeStats({ version: 1, scannedAt: 9 }).files, {})
+  assert.equal(normalizeStats({ version: 1, scannedAt: 9 }).scannedAt, 0)
+})
+
+/* ------------------------------------------------------------------------- */
+/* session-log statistics                                                    */
+/* ------------------------------------------------------------------------- */
+
+function frames(events) {
+  return Buffer.concat(events.map(event => zstdCompressSync(Buffer.from(`${JSON.stringify(event)}\n`, 'utf8'))))
+}
+
+const BASE_TIME = Date.UTC(2026, 11, 5, 10, 0, 0)
+
+function sessionEvents() {
+  return [
+    { type: 'session', version: 4, id: 'session-test', createdAt: BASE_TIME, cwd: 'D:\\proj', agentPreset: 'standard' },
+    { type: 'session/title', seq: 0, time: BASE_TIME + 10, data: { title: 'Demo session' } },
+    { type: 'tool/call', seq: 1, time: BASE_TIME + 100, data: { turn: 1, step: 1, callId: 'call-a', name: 'skill', arguments: '{"name":"alpha"}' } },
+    { type: 'tool/result', seq: 2, time: BASE_TIME + 200, data: { message: { role: 'tool', toolCallId: 'call-a', content: [{ type: 'text', text: '<skill_content name="alpha">…</skill_content>' }] } } },
+    { type: 'tool/call', seq: 3, time: BASE_TIME + 300, data: { turn: 1, step: 2, callId: 'call-b', name: 'skill', arguments: '{"name":"beta"}' } },
+    { type: 'tool/result', seq: 4, time: BASE_TIME + 400, data: { message: { role: 'tool', toolCallId: 'call-b', content: [{ type: 'text', text: 'No such skill: beta' }] } } },
+    { type: 'tool/call', seq: 5, time: BASE_TIME + 500, data: { turn: 2, step: 1, callId: 'call-c', name: 'bash', arguments: '{"command":"ls"}' } },
+    { type: 'user/message', seq: 6, time: BASE_TIME + 600, data: { source: { kind: 'skill-invocation', name: 'gamma', form: 'instructions' }, content: [{ type: 'text', text: '/gamma' }] } },
+  ]
+}
+
+async function makeSessionLog(dir, name, buffer) {
+  await mkdir(dir, { recursive: true })
+  const path = join(dir, name)
+  await writeFile(path, buffer)
+  const info = await stat(path)
+  return { path, size: info.size, mtimeMs: Math.round(info.mtimeMs) }
+}
+
+test('statistics: multi-frame zstd session log counts model, user and failed loads', async () => {
+  const root = await mkdtemp(join(scratch, 'sessions-'))
+  const dir = join(root, '--D-proj--', 'session-test')
+  const file = await makeSessionLog(dir, 'session.v4.jsonl.zstd', frames(sessionEvents()))
+
+  const logs = await listSessionLogs(root)
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].path, file.path)
+  assert.ok(logs[0].size > 0)
+
+  const { record, bytes } = await scanSessionLog(file)
+  assert.equal(record.sessionId, 'session-test')
+  assert.equal(record.cwd, 'D:\\proj')
+  assert.equal(record.title, 'Demo session')
+  assert.equal(record.skills.alpha.calls, 1)
+  assert.equal(record.skills.alpha.failed, 0)
+  assert.equal(record.skills.beta.calls, 1)
+  assert.equal(record.skills.beta.failed, 1)
+  assert.equal(record.skills.gamma.user, 1)
+  assert.equal(record.skills.gamma.calls ?? 0, 0)
+  assert.ok(bytes > 0)
+
+  const cache = { version: 1, root, scannedAt: Date.now(), elapsedMs: 5, files: { [file.path]: record } }
+  const stats = aggregateStats(cache)
+  assert.equal(stats.totals.loads, 2)
+  assert.equal(stats.totals.attempts, 3)
+  assert.equal(stats.totals.model, 2)
+  assert.equal(stats.totals.user, 1)
+  assert.equal(stats.totals.failed, 1)
+  assert.equal(stats.totals.skillsUsed, 2)
+  assert.equal(stats.totals.skillsTried, 3)
+  assert.equal(stats.totals.sessionsWithLoads, 1)
+  assert.equal(stats.totals.sessionsTotal, 1)
+  assert.equal(stats.skills.alpha.total, 1)
+  assert.equal(stats.skills.alpha.attempts, 1)
+  assert.equal(stats.skills.beta.total, 0)
+  assert.equal(stats.skills.beta.attempts, 1)
+  assert.equal(stats.skills.beta.failed, 1)
+  assert.equal(stats.failures.length, 1)
+  assert.equal(stats.failures[0].name, 'beta')
+  assert.equal(stats.failures[0].failed, true)
+  assert.equal(stats.recent[0].name, 'gamma')
+  assert.equal(stats.recent[0].source, 'user')
+  assert.equal(stats.recent[0].title, 'Demo session')
+  assert.deepEqual(stats.skills.alpha.workspaces, [{ cwd: 'D:\\proj', count: 1 }])
+  // A skill with attempts but no successful load must not claim a workspace.
+  assert.deepEqual(stats.skills.beta.workspaces, [])
+})
+
+test('statistics: plain JSONL logs are supported', async () => {
+  const root = await mkdtemp(join(scratch, 'sessions-plain-'))
+  const dir = join(root, 'ws', 'session-plain')
+  const text = sessionEvents().map(event => `${JSON.stringify(event)}\n`).join('')
+  const file = await makeSessionLog(dir, 'session.v4.jsonl', Buffer.from(text, 'utf8'))
+  const { record } = await scanSessionLog(file)
+  assert.equal(record.skills.alpha.calls, 1)
+  assert.equal(record.skills.gamma.user, 1)
+})
+
+test('statistics: appending a frame changes the recorded totals', async () => {
+  const root = await mkdtemp(join(scratch, 'sessions-append-'))
+  const dir = join(root, 'ws', 'session-append')
+  const file = await makeSessionLog(dir, 'session.v4.jsonl.zstd', frames(sessionEvents()))
+  const first = await scanSessionLog(file)
+  const extra = frames([
+    { type: 'tool/call', seq: 7, time: BASE_TIME + 900, data: { turn: 3, step: 1, callId: 'call-d', name: 'skill', arguments: '{"name":"alpha"}' } },
+    { type: 'tool/result', seq: 8, time: BASE_TIME + 950, data: { message: { role: 'tool', toolCallId: 'call-d', content: [{ type: 'text', text: '<skill_content name="alpha">…</skill_content>' }] } } },
+  ])
+  const appended = join(dir, 'session.v4.jsonl.zstd')
+  await writeFile(appended, Buffer.concat([await readFile(file.path), extra]))
+  const info = await stat(appended)
+  const second = await scanSessionLog({ path: appended, size: info.size, mtimeMs: Math.round(info.mtimeMs) })
+  assert.equal(first.record.skills.alpha.calls, 1)
+  assert.equal(second.record.skills.alpha.calls, 2)
+  assert.ok(first.record.bytes < second.record.bytes)
+})
+
+/* ------------------------------------------------------------------------- */
+/* creation / modification history and git state                             */
+/* ------------------------------------------------------------------------- */
+
+function gitBinary() {
+  try {
+    execFileSync('git', ['--version'], { encoding: 'utf8', windowsHide: true })
+    return 'git'
+  } catch {
+    return GIT_CANDIDATES.find(candidate => existsSync(candidate))
+  }
+}
+
+function gitRun(cwd, args) {
+  const git = gitBinary()
+  assert.ok(git, 'the local git executable is required for this test')
+  return execFileSync(git, args, { cwd, encoding: 'utf8', windowsHide: true })
+}
+
+function normalizedPath(value) {
+  return String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+test('summarizeChanges and parseCommits read git output', () => {
+  const changes = summarizeChanges(' M a.md\u0000?? b.md\u0000A  c.md\u0000')
+  assert.equal(changes.total, 3)
+  assert.equal(changes.staged, 1)
+  assert.equal(changes.unstaged, 1)
+  assert.equal(changes.untracked, 1)
+  assert.deepEqual(changes.files.map(entry => entry.path), ['a.md', 'b.md', 'c.md'])
+
+  const commits = parseCommits('0123456789abcdef\u001f2026-12-05T10:00:00+08:00\u001fAlice\u001ffeat: demo\nfedcba9876543210\u001f2026-12-04T09:00:00+08:00\u001fBob\u001finit')
+  assert.equal(commits.length, 2)
+  assert.equal(commits[0].short, '0123456')
+  assert.equal(commits[0].author, 'Alice')
+  assert.equal(commits[0].subject, 'feat: demo')
+  assert.ok(commits[0].time > commits[1].time)
+})
+
+test('fsHistory and gitHistoryFor describe a skill inside a git repository', async () => {
+  const repo = await mkdtemp(join(scratch, 'gitrepo-'))
+  gitRun(repo, ['init', '-b', 'main'])
+  const skillDir = join(repo, 'demo-skill')
+  await mkdir(join(skillDir, 'references'), { recursive: true })
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: demo-skill\ndescription: Demo\n---\n', 'utf8')
+  await writeFile(join(skillDir, 'references', 'a.md'), 'a', 'utf8')
+  gitRun(repo, ['add', '-A'])
+  gitRun(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'feat: add demo skill'])
+
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: demo-skill\ndescription: Demo v2\n---\n', 'utf8')
+  await writeFile(join(skillDir, 'extra.md'), 'x', 'utf8')
+
+  const layout = describeLayout(join(skillDir, 'SKILL.md'))
+  const fs = await fsHistory(layout)
+  assert.equal(fs.kind, 'bundle')
+  assert.ok(fs.createdAt > 0)
+  assert.ok(fs.modifiedAt >= fs.createdAt)
+  assert.ok(fs.fileCount >= 3)
+  assert.ok(fs.files.some(file => file.name === 'SKILL.md'))
+  assert.ok(fs.files.some(file => file.name === 'a.md'))
+
+  const toolkit = createGitToolkit(normalizeConfig({}))
+  const info = await gitHistoryFor(toolkit, { probeDir: skillDir, targetPath: skillDir })
+  assert.equal(normalizedPath(info.repo), normalizedPath(repo))
+  assert.equal(info.branch, 'main')
+  assert.equal(info.detached, false)
+  assert.equal(info.relPath, 'demo-skill')
+  assert.ok(info.commits.length >= 1)
+  assert.match(info.commits[0].subject, /add demo skill/)
+  assert.ok(info.dirty.total >= 2)
+  assert.ok(info.dirty.files.some(file => file.path.endsWith('extra.md')))
+  assert.ok(info.repository.total >= 2)
+  assert.ok(info.head !== null)
+  assert.notEqual(info.head.hash, undefined)
+  assert.deepEqual(info.warnings, [])
+})
+
+test('gitHistoryFor reports a non-repository skill without throwing', async () => {
+  const directory = await mkdtemp(join(scratch, 'plain-'))
+  await writeFile(join(directory, 'SKILL.md'), '---\nname: plain\n---\n', 'utf8')
+  const toolkit = createGitToolkit(normalizeConfig({}))
+  const info = await gitHistoryFor(toolkit, { probeDir: directory, targetPath: directory })
+  assert.equal(info.repo, null)
+  assert.equal(info.reason, 'not-a-repo')
+  assert.equal(info.branch, undefined)
+})
+
+test('buildSkillHistory follows a catalog skill and the archive fallback', async () => {
+  const repo = await mkdtemp(join(scratch, 'histrepo-'))
+  gitRun(repo, ['init', '-b', 'main'])
+  const skillDir = join(repo, 'demo-skill')
+  await mkdir(skillDir, { recursive: true })
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: demo-skill\ndescription: Demo\n---\n', 'utf8')
+  gitRun(repo, ['add', '-A'])
+  gitRun(repo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'feat: add demo'])
+
+  const summary = {
+    name: 'demo-skill',
+    description: 'Demo',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: join(skillDir, 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const config = normalizeConfig({})
+  const state = normalizeState(undefined)
+  state.roots.push({ path: repo, source: 'user-dsh' })
+  const toolkit = createGitToolkit(config)
+  const cache = new Map()
+
+  const active = await buildSkillHistory(fakeContext(summary), config, state, toolkit, cache, 'demo-skill', true)
+  assert.equal(active.ok, true)
+  assert.equal(active.archived, false)
+  assert.ok(active.fs.fileCount >= 1)
+  assert.ok(active.git !== null)
+  assert.equal(active.gitReason, null)
+  assert.equal(normalizedPath(active.git.repo), normalizedPath(repo))
+
+  await actionArchive(fakeContext(summary), config, state, { name: 'demo-skill' })
+  const archived = await buildSkillHistory(fakeContext(undefined), config, state, toolkit, cache, 'demo-skill', true)
+  assert.equal(archived.ok, true)
+  assert.equal(archived.archived, true)
+  assert.ok(archived.fs.files.length >= 1)
+  assert.ok(archived.git !== null)
+  assert.ok(archived.git.dirty.total >= 1)
+  assert.ok(archived.git.dirty.files.some(file => file.status.includes('D')))
+})
+
+test('buildSkillHistory skips git for a bundled skill and rejects unknown names', async () => {
+  const config = normalizeConfig({})
+  const state = normalizeState(undefined)
+  const toolkit = createGitToolkit(config)
+  const packaged = join(scratch, 'node_modules', '@deepseek-ai', 'pkg', 'skills', 'packaged', 'SKILL.md')
+  const summary = {
+    name: 'packaged',
+    description: 'Packaged',
+    source: 'custom',
+    provider: 'filesystem',
+    path: packaged,
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const bundled = await buildSkillHistory(fakeContext(summary), config, state, toolkit, new Map(), 'packaged', true)
+  assert.equal(bundled.ok, true)
+  assert.equal(bundled.git, null)
+  assert.equal(bundled.gitReason, 'package')
+
+  await assert.rejects(
+    () => buildSkillHistory(fakeContext(undefined), config, state, toolkit, new Map(), 'missing-skill', true),
+    /not in the catalog or the archive/,
+  )
+})
+
+/* ------------------------------------------------------------------------- */
+/* source detail                                                             */
+/* ------------------------------------------------------------------------- */
+
+test('source detail: helpers classify packages, roots and kinds', () => {
+  assert.equal(rootHint('C:\\dsh\\data\\skills'), 'data/skills')
+  assert.equal(rootHint('C:\\Users\\alice\\.agents\\skills'), '.agents/skills')
+  assert.equal(rootHint('D:\\work\\project\\skills-src'), 'skills-src')
+  assert.equal(
+    packageNameFromPath('D:\\x\\node_modules\\@deepseek-ai\\dsh-agent-preset\\skills\\a\\SKILL.md'),
+    '@deepseek-ai/dsh-agent-preset',
+  )
+  assert.equal(packageNameFromPath('D:\\x\\node_modules\\dsh-office\\skills\\a.md'), 'dsh-office')
+  assert.equal(packageNameFromPath('D:\\skills\\a\\SKILL.md'), '')
+  assert.equal(sourceKindOf('user-dsh'), 'user')
+  assert.equal(sourceKindOf('user-agents'), 'shared')
+  assert.equal(sourceKindOf('bundled'), 'bundled')
+  assert.equal(sourceKindOf('weird'), 'unknown')
+
+  const archived = sourceInfoForArchive({
+    source: 'user-dsh',
+    provider: 'filesystem',
+    root: 'C:\\dsh\\data\\skills',
+    path: 'C:\\dsh\\data\\skills\\demo\\SKILL.md',
+    linkedFrom: ['D:\\links\\demo'],
+  })
+  assert.equal(archived.kind, 'user')
+  assert.equal(archived.hint, 'data/skills')
+  assert.deepEqual(archived.linkedFrom, ['D:\\links\\demo'])
+})
+
+test('source detail: a junctioned skill reports the real root and its link', async () => {
+  const base = await mkdtemp(join(scratch, 'srcinfo-'))
+  const realRoot = join(base, 'skills-src')
+  const linkRoot = join(base, 'links')
+  await mkdir(join(realRoot, 'demo-skill'), { recursive: true })
+  await writeFile(join(realRoot, 'demo-skill', 'SKILL.md'), '---\nname: demo-skill\n---\n', 'utf8')
+  await mkdir(linkRoot, { recursive: true })
+  await symlink(join(realRoot, 'demo-skill'), join(linkRoot, 'demo-skill'), process.platform === 'win32' ? 'junction' : 'dir')
+
+  const state = normalizeState(undefined)
+  state.roots.push({ path: linkRoot, source: 'user-dsh' })
+  const layout = describeLayout(join(realRoot, 'demo-skill', 'SKILL.md'))
+  const info = await describeSourceInfo(state, {
+    name: 'demo-skill',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: layout.file,
+  }, layout)
+  assert.equal(info.kind, 'user')
+  assert.equal(info.root, realRoot)
+  assert.equal(info.hint, 'skills-src')
+  assert.equal(info.linkedFrom.length, 1)
+  assert.equal(normalizedPath(info.linkedFrom[0]), normalizedPath(join(linkRoot, 'demo-skill')))
+})
+
+test('source detail: a packaged preset skill is labeled by its package', async () => {
+  const state = normalizeState(undefined)
+  const file = join(scratch, 'node_modules', '@deepseek-ai', 'dsh-agent-preset', 'skills', 'dsh-doc', 'SKILL.md')
+  const layout = describeLayout(file)
+  const info = await describeSourceInfo(state, {
+    name: 'dsh-doc',
+    source: 'custom',
+    provider: 'filesystem',
+    path: file,
+  }, layout)
+  assert.equal(info.kind, 'package')
+  assert.equal(info.packageName, '@deepseek-ai/dsh-agent-preset')
+  assert.equal(info.hint, 'dsh-agent-preset')
+  assert.equal(info.root, layout.root)
+  assert.deepEqual(info.linkedFrom, [])
+})
+
+/* ------------------------------------------------------------------------- */
+/* real archive → restore → delete flow                                      */
+/* ------------------------------------------------------------------------- */
+
+function fakeContext(summary) {
+  return {
+    get(skillName) {
+      if (skillName === 'agents') return { list: () => [] }
+      return undefined
+    },
+    skills: {
+      snapshot: async () => ({ skills: summary === undefined ? [] : [summary], complete: true }),
+    },
+  }
+}
+
+async function makeRoot() {
+  const root = await mkdtemp(join(scratch, 'skills-'))
+  const dir = join(root, 'demo-skill')
+  await mkdir(join(dir, 'references'), { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: demo-skill\ndescription: A demo skill\n---\n\n# Demo\n', 'utf8')
+  await writeFile(join(dir, 'references', 'note.md'), 'kept', 'utf8')
+  return { root, dir }
+}
+
+/** Windows can hold a directory handle briefly; retry the test's own moves. */
+async function moveWithRetry(from, to) {
+  const { rename } = await import('node:fs/promises')
+  let lastError
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      lastError = error
+      await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)))
+    }
+  }
+  throw lastError
+}
+
+test('archive moves the bundle into _archived, restore puts it back, delete removes it', async () => {
+  const { root, dir } = await makeRoot()
+  const summary = {
+    name: 'demo-skill',
+    description: 'A demo skill',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: join(dir, 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const ctx = fakeContext(summary)
+  const config = normalizeConfig({})
+  const state = normalizeState(undefined)
+  state.roots.push({ path: root, source: 'user-dsh' })
+
+  const archivedResult = await actionArchive(ctx, config, state, { name: 'demo-skill' })
+  assert.equal(state.archive.length, 1)
+  assert.equal(archivedResult.archivePath, join(root, '_archived', 'demo-skill'))
+  assert.equal(existsSync(dir), false)
+  assert.equal(existsSync(join(root, '_archived', 'demo-skill', 'SKILL.md')), true)
+  assert.equal(existsSync(join(root, '_archived', 'demo-skill', 'references', 'note.md')), true)
+
+  const scanned = await listArchived(state)
+  assert.equal(scanned.records.length, 1)
+  assert.equal(scanned.records[0].name, 'demo-skill')
+  assert.equal(scanned.records[0].kind, 'bundle')
+
+  await actionRestore(state, { archivePath: archivedResult.archivePath })
+  assert.equal(state.archive.length, 0)
+  assert.equal(existsSync(join(dir, 'SKILL.md')), true)
+
+  const rearchived = await actionArchive(ctx, config, state, { name: 'demo-skill' })
+  await assert.rejects(
+    () => actionDelete(state, { archivePath: rearchived.archivePath, confirmName: 'wrong-name' }),
+    /type the skill name/,
+  )
+  await actionDelete(state, { archivePath: rearchived.archivePath, confirmName: 'demo-skill' })
+  assert.equal(existsSync(rearchived.archivePath), false)
+  assert.equal(state.archive.length, 0)
+})
+
+test('archive refuses a skill inside node_modules', async () => {
+  const root = await mkdtemp(join(scratch, 'nm-'))
+  const dir = join(root, 'node_modules', 'pkg', 'skills', 'packaged')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: packaged\ndescription: Packaged\n---\n', 'utf8')
+  const summary = {
+    name: 'packaged',
+    description: 'Packaged',
+    source: 'custom',
+    provider: 'filesystem',
+    path: join(dir, 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const state = normalizeState(undefined)
+  await assert.rejects(
+    () => actionArchive(fakeContext(summary), normalizeConfig({}), state, { name: 'packaged' }),
+    /installed package or a bundled root/,
+  )
+  assert.equal(state.archive.length, 0)
+  assert.equal(existsSync(join(dir, 'SKILL.md')), true)
+})
+
+test('delete refuses a path outside the archive folder', async () => {
+  const { dir } = await makeRoot()
+  const state = normalizeState(undefined)
+  // A corrupted/hostile manifest pointing at real skill files must not delete them.
+  state.archive.push({
+    id: 'x',
+    name: 'demo-skill',
+    description: '',
+    whenToUse: '',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    kind: 'bundle',
+    root: join(scratch, 'elsewhere'),
+    path: join(dir, 'SKILL.md'),
+    archivePath: dir,
+    restoreTo: join(scratch, 'elsewhere', 'demo-skill'),
+    linkedFrom: [],
+    archivedAt: Date.now(),
+    mtimeMs: 0,
+    size: 0,
+  })
+  await assert.rejects(
+    () => actionDelete(state, { archivePath: dir, confirmName: 'demo-skill' }),
+    /outside the archive folder/,
+  )
+  const info = await stat(join(dir, 'SKILL.md'))
+  assert.ok(info.isFile())
+})
+
+test('a scan-only archive entry is adopted into the manifest', async () => {
+  const { root, dir } = await makeRoot()
+  const archiveDir = join(root, '_archived')
+  await mkdir(archiveDir, { recursive: true })
+  await moveWithRetry(dir, join(archiveDir, 'demo-skill'))
+  const state = normalizeState(undefined)
+  state.roots.push({ path: root, source: 'user-dsh' })
+  const scanned = await listArchived(state)
+  assert.equal(scanned.changed, true)
+  assert.equal(state.archive.length, 1)
+  assert.equal(state.archive[0].name, 'demo-skill')
+  assert.equal(state.archive[0].restoreTo, join(root, 'demo-skill'))
+  const restored = await actionRestore(state, { archivePath: state.archive[0].archivePath })
+  assert.equal(restored.restoredTo, join(root, 'demo-skill'))
+  const body = await readFile(join(root, 'demo-skill', 'SKILL.md'), 'utf8')
+  assert.match(body, /name: demo-skill/)
+})
+
+test('a junctioned skill archives its real directory and delete prunes the dangling link', async () => {
+  const { symlink } = await import('node:fs/promises')
+  const root = await mkdtemp(join(scratch, 'linkroot-'))
+  const targetParent = await mkdtemp(join(scratch, 'target-'))
+  const target = join(targetParent, 'linked-skill')
+  await mkdir(target, { recursive: true })
+  await writeFile(join(target, 'SKILL.md'), '---\nname: linked-skill\ndescription: Linked\n---\n', 'utf8')
+  const link = join(root, 'linked-skill')
+  await symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+
+  // The registry reports the resolved path, exactly as dsh-skill-filesystem does.
+  const summary = {
+    name: 'linked-skill',
+    description: 'Linked',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: join(target, 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const state = normalizeState(undefined)
+  state.roots.push({ path: root, source: 'user-dsh' })
+
+  const archived = await actionArchive(fakeContext(summary), normalizeConfig({}), state, { name: 'linked-skill' })
+  assert.equal(archived.archivePath, join(targetParent, '_archived', 'linked-skill'))
+  assert.deepEqual(state.archive[0].linkedFrom, [link])
+  assert.equal(existsSync(target), false)
+  // The junction still exists, now dangling, so the skill is not discoverable.
+  assert.ok((await lstat(link)).isSymbolicLink())
+
+  await actionRestore(state, { archivePath: archived.archivePath })
+  const restored = await stat(join(link, 'SKILL.md'))
+  assert.ok(restored.isFile())
+
+  const rearchived = await actionArchive(fakeContext(summary), normalizeConfig({}), state, { name: 'linked-skill' })
+  const deleted = await actionDelete(state, { archivePath: rearchived.archivePath, confirmName: 'linked-skill' })
+  assert.equal(deleted.removed, true)
+  assert.deepEqual(deleted.prunedLinks, [link])
+  assert.equal(existsSync(link), false)
+  assert.equal(existsSync(target), false)
+})
+
+/* ------------------------------------------------------------------------- */
+/* end-to-end routes with a fake Cordis context                              */
+/* ------------------------------------------------------------------------- */
+
+test('the host routes serve catalog, statistics and refresh end to end', async () => {
+  const sessionsRoot = join(scratch, 'dsh', 'sessions')
+  await makeSessionLog(
+    join(sessionsRoot, '--D-proj--', 'session-e2e'),
+    'session.v4.jsonl.zstd',
+    frames(sessionEvents()),
+  )
+  const skillRoot = await mkdtemp(join(scratch, 'e2e-skills-'))
+  const skillDir = join(skillRoot, 'alpha')
+  await mkdir(skillDir, { recursive: true })
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: alpha\ndescription: Alpha skill\ncategory: study\n---\n', 'utf8')
+
+  const routes = new Map()
+  const context = {
+    connection: {
+      fetch: {
+        register(spec) {
+          routes.set(spec.path, spec.fetch)
+          return async () => {}
+        },
+      },
+    },
+    skills: {
+      snapshot: async () => ({
+        skills: [{
+          name: 'alpha',
+          description: 'Alpha skill',
+          source: 'user-dsh',
+          provider: 'filesystem',
+          path: join(skillDir, 'SKILL.md'),
+          invocation: { modelInvocable: true, userInvocable: true },
+        }],
+        complete: true,
+      }),
+    },
+    get(service) {
+      if (service === 'agents') return { list: () => [] }
+      return undefined
+    },
+    effect(run) {
+      const cleanup = run()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return cleanup
+    },
+    logger: () => ({ warn() {} }),
+  }
+  const cleanups = []
+  apply(context, { catalogCacheTtlMs: 1, statsMaxAgeMs: 1, statsScanBudgetMs: 20000 })
+
+  const inventory = routes.get('/api/skill-manager/inventory')
+  const action = routes.get('/api/skill-manager/action')
+  const history = routes.get('/api/skill-manager/history')
+  assert.equal(typeof inventory, 'function')
+  assert.equal(typeof action, 'function')
+  assert.equal(typeof history, 'function')
+
+  let body
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const response = await inventory(new Request('http://localhost/api/skill-manager/inventory?stats=1'))
+    body = await response.json()
+    if (body.stats?.status === 'ready' && (body.stats?.totals?.sessionsTotal ?? 0) > 0) break
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.equal(body.ok, true)
+  assert.equal(body.stats.status, 'ready')
+  assert.equal(body.stats.totals.sessionsTotal, 1)
+  assert.equal(body.stats.totals.loads, 2)
+  assert.equal(body.stats.totals.failed, 1)
+  assert.equal(body.stats.failures.length, 1)
+  assert.equal(body.stats.failures[0].name, 'beta')
+  const alpha = body.skills.find(skill => skill.name === 'alpha')
+  assert.equal(alpha.category, 'study')
+  assert.equal(alpha.usage.total, 1)
+  assert.equal(alpha.sourceInfo.kind, 'user')
+  assert.equal(alpha.sourceInfo.root, skillRoot)
+  assert.equal(alpha.sourceInfo.hint, basename(skillRoot))
+
+  const refreshResponse = await action(new Request('http://localhost/api/skill-manager/action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'stats.refresh' }),
+  }))
+  const refreshed = await refreshResponse.json()
+  assert.equal(refreshed.ok, true)
+  assert.equal(refreshed.inventory.stats.totals.loads, 2)
+
+  const missing = await action(new Request('http://localhost/api/skill-manager/action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'skill.restore', archivePath: join(skillRoot, '_archived', 'nope') }),
+  }))
+  const missingBody = await missing.json()
+  assert.equal(missingBody.ok, false)
+  assert.equal(missingBody.code, 'NOT_FOUND')
+
+  const historyResponse = await history(new Request(`http://localhost/api/skill-manager/history?name=alpha&force=1`))
+  const historyBody = await historyResponse.json()
+  assert.equal(historyBody.ok, true)
+  assert.equal(historyBody.name, 'alpha')
+  assert.equal(historyBody.archived, false)
+  assert.ok(historyBody.fs.fileCount >= 1)
+  assert.ok(historyBody.fs.files.some(file => file.name === 'SKILL.md'))
+  assert.equal(historyBody.git, null)
+  assert.equal(historyBody.gitReason, 'not-a-repo')
+
+  const unknownHistory = await history(new Request('http://localhost/api/skill-manager/history?name=missing-skill'))
+  const unknownHistoryBody = await unknownHistory.json()
+  assert.equal(unknownHistoryBody.ok, false)
+  assert.equal(unknownHistoryBody.code, 'NOT_FOUND')
+
+  for (const cleanup of cleanups.splice(0)) {
+    try {
+      await cleanup()
+    } catch {
+      // Effects are best-effort here.
+    }
+  }
+})

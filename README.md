@@ -1,0 +1,195 @@
+# 技能管理（@JSH-BITSAE/dsh-skill-manager）
+
+> 非官方社区插件，由 JSH-BITSAE 独立开发维护，与 DeepSeek 官方无关。
+
+DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部技能（Skill）：
+
+- **全部技能**：列表只放名称、来源徽标、描述与操作（归档/只读），不再堆加载次数与路径/时间；
+  路径、时间、大小、调用方式与加载情况都在点开后的详情里。技能按功能分成「计算与仿真 / 解题与课程 / 科研与文献 / 写作与汇报 / 绘图与图像 / 网页与检索 / 系统与插件 / 文件与整理 / 其他」，
+  可折叠分组、搜索、按类别筛选、按名称/修改时间/加载次数排序。
+- **来源一到具体位置**：来源徽标显示「类别 · 根目录/包名」，例如 `用户技能 · data/skills`、
+  `预设软件包 · dsh-agent-preset`、`插件 · dsh-office`；经 junction 接入的技能显示真实所在根（如 `skills-src`），
+  详情里另有「来源根目录 / 软件包 / 链接来源」。
+- **归档**：把技能移到它所在**技能根目录下的 `_archived` 文件夹**，源文件一个都不删。
+  `dsh-skill-filesystem` 只认 `<root>/<name>/SKILL.md` 与 `<root>/<name>.md`（深度一层），
+  因此归档后 DSH 不会在系统提示的技能目录里列出它，`skill` 工具也无法加载它；下一次目录刷新即生效。
+- **已归档**：单独窗口列出归档项，可**恢复**（移回原位）或**彻底删除**（删除已归档的文件，需输入技能名确认）。
+- **创建与修改记录 + git 状态**：详情弹窗里按需加载（不拖慢列表）——
+  - 技能自身的创建时间、最近修改时间、目录里最近变动的文件（最多 8 个，按 mtime）；
+  - 若技能所在目录在 git 仓库里：仓库、分支（或游离 HEAD）、**该技能路径**的未提交项与仓库整体未提交项、最近 6 条**触碰该技能的提交**（时间 + 摘要 + 短 hash）；
+  - 不在仓库里就只显示文件时间；内置技能（`node_modules`）跳过 git；已归档技能用归档前路径查历史，所以仍能看到提交与被删除的状态。
+- **统计**：不拦截技能注册表，而是**解压本机会话日志**逐条统计：
+  - `tool/call` 且 `data.name === "skill"` → 一次模型调用；配对的 `tool/result` 判断成功/失败；
+  - `user/message` 且 `data.source.kind === "skill-invocation"` → 一次用户调用；
+  - 汇总 成功加载 / 尝试 / 失败 / 模型 / 用户、用过的技能数、涉及会话、近 14 天趋势、加载排行、最近加载、按工作区分布；
+  - 每个技能详情里也有自己的 14 天趋势、最近记录与工作区分布。
+
+## 安装
+
+要求：DSH 0.2.2-rc.5（Web profile）。
+
+**在 DSH Web 里装**：**Plugins** → 安装插件，填入 `github:JSH-BITSAE/dsh-skill-manager`，安装后启用本 bundle，再刷新页面（Ctrl+Shift+R）。
+
+**命令行**：
+
+```bash
+dsh plugin --profile web add "github:JSH-BITSAE/dsh-skill-manager"
+```
+
+装完在 Plugins 页确认已启用。
+
+**本地开发**：克隆本仓库后安装本地目录：
+
+```bash
+dsh plugin --profile web add "link:<本仓库路径>"
+```
+
+再在 `$DSH_HOME/profiles/web/cordis.patch.yml` 追加：
+
+```yaml
+- insert:
+    - id: skill-manager
+      name: '@JSH-BITSAE/dsh-skill-manager'
+      config:
+        rev: 1
+        catalogCacheTtlMs: 1500
+        maxAgents: 8
+```
+
+`rev` 没有业务含义，改大即可让 loader 重新加载 Host 半；Client 半改动刷新页面即可。
+
+**卸载**：`dsh plugin --profile web remove "@JSH-BITSAE/dsh-skill-manager"`，再删掉 patch 里对应的 `insert` 段。
+
+## 统计是怎么做的（准确性）
+
+- 日志位置：`$DSH_HOME/sessions/<workspace>/<session>/session*.jsonl[.zstd]`，全部扫描（含子智能体会话、已归档会话）。
+- **DSH 每次追加事件都写一个独立的 zstd frame**，整个文件是多帧拼接；Node 的一次性 `zstdDecompressSync` 只解第一帧。
+  插件按 zstd 魔数逐帧解码（魔数出现在压缩数据内部时自动加宽边界重试），并且只把含事件标记的帧转成字符串、只对候选行做 `JSON.parse`。
+- 首轮全量扫描约 **6 秒 / 520 MB 解压**（140 个日志）；结果按文件（size+mtime）缓存进状态文件，
+  之后每轮只重新解压**变化的那几个文件**，且支持**从上次字节偏移续扫**（日志 append-only）。实测第二次刷新 ≈ 34 ms。
+- 扫描是后台任务，不会阻塞对话：每 800 帧 / 每 3 个文件让出事件循环；面板在统计期间每 2.5 秒刷新进度。
+- 统计口径：`成功加载 = 模型调用 - 失败 + 用户调用`；`尝试 = 模型 + 用户`。失败（例如 `disable-model-invocation: true`
+  的技能被模型调用而被拒绝）单独计数，不计入加载次数。
+- 日志是逐事件落盘的，所以刚用完技能就能在“刷新”后看到；日志被重写/截断时自动整篇重建该文件。
+
+## 安全边界
+
+- 只会移动**文件系统来源**的技能（`user-dsh` / `user-agents` / `project-*` / `custom`）。
+- **绝不触碰 `node_modules` 里的技能**（例如随 `@deepseek-ai/dsh-agent-preset` 分发的 `dsh-doc`）：
+  这类内置/插件技能在界面上标为「只读」，要移除应停用对应插件。
+- 归档 = 同级 `rename`（Windows 上遇到 EPERM/EBUSY 会自动重试 5 次），不跨盘、不复制、不删除；恢复是反向 `rename`。
+- 彻底删除只允许作用于 `<root>/_archived/` 下的路径（后端二次校验路径归属与确认名）。
+- junction / 符号链接技能（例如 `data\skills\web-research-*` 指向 `skills-src`）：归档移动真实目录，链接暂时失效；
+  「彻底删除」时会自动清理失效链接，恢复后链接重新生效。
+- 单个技能的失败不会影响列表读取；状态文件损坏时面板照常列出技能，并在顶部给出提示。
+
+## 分类规则
+
+先看技能 frontmatter 的 `category:`（支持中英文别名：`study` / `课程` / `计算` …），
+否则按**技能名**匹配关键词，最后按描述兜底；匹配是「单词起始」而不是任意子串（`search` 不会命中 `research`）。
+分类逻辑有 45 个真实技能名的单元测试。
+
+## 创建与修改记录 / git 状态怎么取
+
+- 详情弹窗打开时才请求 `GET /api/skill-manager/history?name=<技能名>`；列表与统计不受影响。
+- 文件时间线：技能目录 birthtime + 最近修改时间；bundle 技能限制深度 4、最多 600 个文件，返回 mtime 最新的 8 个。
+- git：优先用 PATH 里的 `git`，找不到再试 Git for Windows 的默认安装路径，
+  `GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`、`core.fsmonitor=false`；
+  `rev-parse --show-toplevel` 找仓库（缓存 60s）→ 分支/游离 HEAD → `status --porcelain=v1 -z -- <路径>`（技能级）+ 仓库级
+  → `log -n 6 --format` 该路径的提交；仓库级状态缓存 15s，详情结果缓存 20s。
+- 归档技能的 git 历史按**归档前路径**查，因此删除与提交仍可追溯。
+- 每个技能的「最近记录」保留**近 3 个月**的加载（单文件最多 40 条、清单里最多 24 条），详情里不再画 14 天图表。
+- **失败只标在加载记录里**：列表行、分组头、排行都不挂「失败」徽章；「使用情况」保留失败计数，单条记录保留失败标记。
+
+## 详情弹窗的排版约定
+
+- 字号比列表页大一档：正文 14px、标签 13.5–14px、统计数值 22px；标签用次级色而不是三级灰。
+- 「创建与修改」用两列键值网格（`dt` 100px + `dd`），时间/文件/Git/提交/最近变动各占一行，提交与文件在其中对齐排列。
+- 最近记录里调用方（模型/用户）弱化为灰色小字，会话标题与时间为主信息。
+- 弹窗宽度 780px；内容过长时中间滚动，按钮固定在底部。
+
+## 统计页布局
+
+- 顶部 4×2 指标格；「加载排行」和「最近加载」左右两列并排（约 4:6，窄屏自动堆叠）。
+- 排行只显示 名次 / 技能名 / 次数；最近加载里会话标题用次级色，和技能名区分开。
+- 失败不挂在排行上：底部单开「失败记录（共 N 次）」列表，逐条列出技能、会话与时间（保留最近 30 条）；失败详情超窗口时给出说明。
+- 失败徽章只出现在统计页（排行、单条加载记录）里，技能列表行不挂。
+- 「按工作区」整行展示，字号与排行一致（13.5px）。
+
+## 删除 / 归档按钮顺序
+
+技能详情弹窗右下角固定为「先动作、后关闭」：`归档 | 关闭`、`恢复 | 彻底删除 | 关闭`。
+关闭始终在最右（autofocus），避免把习惯性的关闭位置点成归档/删除。归档与删除确认弹窗仍是 `取消 | 确认`。
+
+## 状态文件
+
+`%LOCALAPPDATA%\dsh-skill-manager\state.json`（Windows），记录归档清单、技能根目录列表与**按文件的统计缓存**。
+原子写入（临时文件 + rename）。文件丢失也不致命：`_archived` 目录会被重新扫描补登，统计缓存会重新构建。
+
+## 归档目录长这样
+
+```
+$DSH_HOME/skills/
+├─ abaqus-compute\SKILL.md          ← 正常技能
+├─ _archived\
+│  └─ old-skill\SKILL.md            ← 已归档：不再被发现，可恢复/删除
+└─ ...
+```
+
+## 配置（loader 行 config）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `catalogCacheTtlMs` | 1500 | 清单缓存时间，避免面板轮询重复扫描技能目录 |
+| `maxAgents` | 8 | 最多按多少个会话目录读取技能目录 |
+| `snapshotTimeoutMs` | 6000 | 单次技能目录快照超时 |
+| `statsMaxAgeMs` | 15000 | 统计检查间隔：重新列出日志、只重扫变化的文件 |
+| `statsScanBudgetMs` | 20000 | 单轮统计扫描的时间预算，超时下次继续 |
+| `gitTimeoutMs` | 6000 | 单条 git 命令超时（详情里的创建/修改记录） |
+| `historyCacheTtlMs` | 20000 | 单个技能的创建/修改记录缓存时间 |
+| `rev` | — | 改大一个数即可让 loader 热重载本行（Host 重新 import、Client 重取 bundle） |
+
+## 停用 / 卸载
+
+- 停用：插件页关掉 `skill-manager`，或在 profile 的 `cordis.patch.yml` 里加 `- id: skill-manager` + `disabled: true`。
+- 卸载后 `_archived` 目录与归档文件仍在原处，可手工移回；状态文件可手工删除。
+
+## 改代码后如何让它生效
+
+本插件以 `link:` 方式装进 profile（本地目录），所以**改文件不会自动生效**：
+
+- **Host（`index.js`）**：改 profile 的 `cordis.patch.yml` 里这段的 `rev`，加一即可让 loader 重新 import 该行：
+
+  ```yaml
+  - id: skill-manager
+    config:
+      rev: 4
+      catalogCacheTtlMs: 1500
+      maxAgents: 8
+  ```
+
+  注意 patch 行会**整段替换** bundle 层同一行的 `config`，所以这些字段要写全。
+- **Client（`client.js`）**：刷新浏览器页面，才会重新取 bundle。
+
+## 已知边界
+
+- 只能归档**文件系统来源**的技能；`node_modules` 内的内置/插件技能是「只读」。
+- 统计以会话日志为准；日志出现前的技能使用无法回溯（本来就没有记录）。
+- 首次统计需要几秒（后台进行，不阻塞对话）；期间列表里的加载次数先显示旧的/空的。
+- 统计会包含子智能体会话与已归档会话里的加载。
+- 深色模式未实测（配色全部走 `--dsw-alias-*` 令牌，未硬编码主题色）。
+
+## 开发自检
+
+```powershell
+node --check index.js
+node --check client.js
+node --test tests/host.test.mjs      # 分类、目录布局、归档→恢复→删除、多帧 zstd 统计、增量追加
+node --test tests/client.test.mjs    # 真实 client bundle 的 React 服务端渲染冒烟测试
+```
+
+`tests/client.test.mjs` 从 `..\dsh-native-memory-ui\tests\runtime` 借 React 18；没有它时该测试自动跳过。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

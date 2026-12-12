@@ -1,0 +1,21 @@
+# dsh-skill-manager bundle patch.
+#
+# Inserts ONE host-plane row that owns the two authenticated same-origin routes
+# the browser half calls (inventory + one action endpoint), plus the optional
+# usage counter attached to the live `ctx.skills` registry.
+#
+# Archive strategy: a filesystem skill is moved into `<root>/_archived/`, which
+# is one level below the scanned skill root, so dsh-skill-filesystem (which only
+# reads `<root>/<name>/SKILL.md` and `<root>/<name>.md`) no longer discovers it.
+# The source files stay intact and the skill returns to the catalog when it is
+# restored. Nothing inside node_modules is ever moved.
+#
+# Disable: switch this bundle off in Plugins, or add `- id: skill-manager
+# disabled: true` to the profile's cordis.patch.yml.
+- insert:
+    - id: skill-manager
+      name: '@JSH-BITSAE/dsh-skill-manager'
+      config:
+        rev: 11
+        catalogCacheTtlMs: 1500
+        maxAgents: 8

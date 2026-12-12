@@ -1,0 +1,60 @@
+{
+  "name": "@JSH-BITSAE/dsh-skill-manager",
+  "version": "0.1.0",
+  "description": "技能管理：列出本机全部技能（来源、时间、描述），按功能分类分组展示，支持归档（保留源文件、从技能目录移除）、已归档窗口内的恢复与彻底删除，并统计每个技能被加载使用的次数。",
+  "type": "module",
+  "icon": "icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "skills",
+    "archive",
+    "usage-stats",
+    "web-ui"
+  ],
+  "author": "JSH-BITSAE",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JSH-BITSAE/dsh-skill-manager.git"
+  },
+  "homepage": "https://github.com/JSH-BITSAE/dsh-skill-manager#readme",
+  "bugs": {
+    "url": "https://github.com/JSH-BITSAE/dsh-skill-manager/issues"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.2-rc.3"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}

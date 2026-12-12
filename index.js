@@ -1,0 +1,2473 @@
+/**
+ * dsh-skill-manager — host half.
+ *
+ * Two authenticated same-origin routes for the browser half:
+ *
+ *   GET  /api/skill-manager/inventory[?stats=1]
+ *   POST /api/skill-manager/action
+ *
+ * Inventory is the live `ctx.skills` catalog, read for each live session cwd
+ * (and its scope, so preset-layer skills such as `dsh-doc` are included) and
+ * merged by skill name. Each summary is enriched with filesystem facts
+ * (mtime/birthtime/size), its layout (bundle directory or flat file), whether it
+ * is archivable, its functional category, and its usage statistics.
+ *
+ * Archive never deletes source content:
+ *   - a filesystem skill moves into `<root>/_archived/<name>/` (bundle) or
+ *     `<root>/_archived/<name>.md` (flat file);
+ *   - `dsh-skill-filesystem` discovers only `<root>/<name>/SKILL.md` and
+ *     `<root>/<name>.md` at depth one, so the moved skill is no longer listed,
+ *     cannot be loaded by the `skill` tool, and is not advertised in the model
+ *     catalog;
+ *   - restore moves it back; permanent delete (offered only for archived
+ *     entries) removes the archived copy.
+ * Nothing inside `node_modules`, the DSH installation, or a bundled root is ever
+ * moved: those skills are shown as read-only.
+ *
+ * Usage statistics are reconstructed from the durable session logs instead of
+ * intercepting the skill registry: every `<DSH_HOME>/sessions/<ws>/<session>/
+ * session*.jsonl[.zstd]` file is decoded frame by frame, and each
+ * `tool/call` whose `data.name === 'skill'` counts as one model load; a
+ * `user/message` whose `data.source.kind === 'skill-invocation'` counts as one
+ * user load; a paired `tool/result` tells whether the load succeeded. The logs
+ * are append-only and flushed per event, so a load is visible as soon as it is
+ * committed. Per-file results are cached in the plugin state and only files
+ * whose size/mtime changed are rescanned.
+ *
+ * DSH appends each event as its own Zstandard frame, so a log is a
+ * concatenation of frames; Node's one-shot zstd decoder stops after the first
+ * frame. Frames are therefore located by scanning for the zstd magic and
+ * decoded one by one, with a fallback that widens the candidate boundary when
+ * the magic occurs inside a frame body.
+ */
+
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { promisify } from 'node:util'
+import { zstdDecompressSync } from 'node:zlib'
+
+const execFileAsync = promisify(execFile)
+
+/** Cordis plugin name; must equal the package and loader row name. */
+export const name = '@local/dsh-skill-manager'
+
+/** Host routes plus the live skill registry the inventory uses. */
+export const inject = ['connection', 'skills']
+
+const INVENTORY_ROUTE = '/api/skill-manager/inventory'
+const ACTION_ROUTE = '/api/skill-manager/action'
+const HISTORY_ROUTE = '/api/skill-manager/history'
+
+/** Directory created beside a skill root to hold archived skills. */
+const ARCHIVE_DIR = '_archived'
+/** Upper bound for one frontmatter file read while scanning archived entries. */
+const MAX_FRONTMATTER_BYTES = 262144
+/** Version of the persisted per-file statistics cache. */
+const STATS_CACHE_VERSION = 2
+/** Zstandard frame magic; each appended session-log event starts a frame. */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+/** Cheap byte-level markers; only matching frames are decoded as text. */
+const STAT_MARKERS = [
+  Buffer.from('"type":"tool/call"'),
+  Buffer.from('"type":"tool/result"'),
+  Buffer.from('"type":"user/message"'),
+  Buffer.from('"type":"session/title"'),
+  Buffer.from('"type":"session",'),
+]
+/** Session log filenames: session*.jsonl.zstd (or plain .jsonl). */
+const SESSION_LOG_RE = /^session.*\.jsonl(\.zstd)?$/
+
+const DEFAULT_CONFIG = Object.freeze({
+  catalogCacheTtlMs: 1500,
+  maxAgents: 8,
+  snapshotTimeoutMs: 6000,
+  statsMaxAgeMs: 15000,
+  statsScanBudgetMs: 20000,
+  gitTimeoutMs: 6000,
+  historyCacheTtlMs: 20000,
+})
+
+/** Filesystem sources whose skills this plugin may move. */
+const FILESYSTEM_SOURCES = new Set([
+  'project-dsh',
+  'project-agents',
+  'custom',
+  'user-dsh',
+  'user-agents',
+])
+
+/** Display labels per discovery source, mirrored by the browser half. */
+const SOURCE_KEYS = [
+  'user-dsh',
+  'user-agents',
+  'custom',
+  'project-dsh',
+  'project-agents',
+  'bundled',
+  'runtime',
+]
+
+/**
+ * Functional categories, matched against the skill NAME first and then against
+ * `description` + `whenToUse`. Names are matched in this order, so a tool word
+ * (`matlab`) never steals a category from a function word (`plotting`).
+ * A skill's frontmatter `category:` overrides all of this.
+ */
+const CATEGORY_RULES = [
+  {
+    key: 'visual',
+    words: [
+      'plotting', 'plot', 'chart', 'image', 'photo', 'video', 'bilibili',
+      'drawing', '绘图', '图像', '图片', '视频', '可视化', '截帧', '配色', '插画',
+    ],
+  },
+  {
+    key: 'study',
+    words: [
+      'homework', 'problem-solving', 'problem', 'physics', 'math', 'formula',
+      'teaching', 'concept', 'verification', '复习', '作业', '习题', '解题', '讲解',
+      '教学', '公式', '物理', '力学', '推导',
+    ],
+  },
+  {
+    key: 'web',
+    words: [
+      'browser', 'web', 'search', 'fetch', 'crawl', 'http', 'url',
+      '网页', '浏览器', '检索', '联网', '抓取', '爬虫',
+    ],
+  },
+  {
+    key: 'research',
+    words: [
+      'zotero', 'literature', 'research', 'experiment', 'citation',
+      'noteexpress', '文献', '综述', '科研', '实验', '数据处理', '引用', '调研',
+    ],
+  },
+  {
+    key: 'compute',
+    words: [
+      'abaqus', 'matlab', 'sympy', 'computation', 'compute', 'solver', 'simulation',
+      '有限元', '仿真', '数值', '符号', '计算', '求解', '建模',
+    ],
+  },
+  {
+    key: 'writing',
+    words: [
+      'office', 'docx', 'pptx', 'xlsx', 'document', 'word', 'excel',
+      'powerpoint', 'presentation', 'report', 'wps', 'latex', 'typst', 'markdown',
+      'writing', '文档', '报告', '演示', '汇报', '排版', '论文写作', '公式排版',
+    ],
+  },
+  {
+    key: 'system',
+    words: [
+      'dsh', 'plugin', 'skill', 'agent', 'sandbox', 'acl', 'worktree', 'vibe',
+      'page', 'panel', 'extension', 'update', 'upgrade', 'diagnose',
+      '插件', '技能', '版本', '升级', '配置', '系统', '界面', '面板', '页面', '扩展',
+    ],
+  },
+  {
+    key: 'files',
+    words: [
+      'file', 'folder', 'directory', 'organize', 'rename', 'dedupe', 'archive',
+      '文件', '目录', '整理', '命名', '去重', '归档',
+    ],
+  },
+]
+
+const CATEGORY_KEYS = [...CATEGORY_RULES.map(rule => rule.key), 'other']
+
+/** Aliases accepted from a skill's frontmatter `category:` field. */
+const CATEGORY_ALIASES = new Map()
+for (const rule of CATEGORY_RULES) {
+  CATEGORY_ALIASES.set(rule.key, rule.key)
+  for (const label of {
+    visual: ['视觉', '绘图', '图像'],
+    study: ['学习', '课程', '解题'],
+    web: ['网络', '检索', '网页'],
+    research: ['科研', '文献'],
+    compute: ['计算', '仿真'],
+    writing: ['写作', '文档', '办公'],
+    system: ['系统', '插件'],
+    files: ['文件', '整理'],
+  }[rule.key] ?? []) CATEGORY_ALIASES.set(label, rule.key)
+}
+CATEGORY_ALIASES.set('other', 'other')
+CATEGORY_ALIASES.set('其他', 'other')
+
+/**
+ * Compiled matchers. ASCII keywords match at a word start (`plot` matches
+ * `plotting`, but `search` must not match the `search` inside `research`);
+ * CJK keywords match anywhere.
+ */
+const CATEGORY_MATCHERS = CATEGORY_RULES.map((rule) => {
+  const tests = rule.words.map((word) => {
+    const lower = word.toLowerCase()
+    if (/[^\x00-\x7F]/.test(lower)) return text => text.includes(lower)
+    const escaped = lower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(^|[^a-z0-9])${escaped}`)
+    return text => pattern.test(text)
+  })
+  return { key: rule.key, tests }
+})
+
+const NO_STORE = { 'cache-control': 'no-store' }
+const WINDOWS = process.platform === 'win32'
+
+/** One user-facing request failure with a stable machine code. */
+class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* configuration                                                             */
+/* ------------------------------------------------------------------------- */
+
+function positiveInteger(value, fallback, max = 1_000_000) {
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, max) : fallback
+}
+
+function normalizeConfig(raw) {
+  const source = raw !== null && typeof raw === 'object' ? raw : {}
+  return {
+    catalogCacheTtlMs: positiveInteger(source.catalogCacheTtlMs, DEFAULT_CONFIG.catalogCacheTtlMs, 60000),
+    maxAgents: positiveInteger(source.maxAgents, DEFAULT_CONFIG.maxAgents, 64),
+    snapshotTimeoutMs: positiveInteger(source.snapshotTimeoutMs, DEFAULT_CONFIG.snapshotTimeoutMs, 60000),
+    statsMaxAgeMs: positiveInteger(source.statsMaxAgeMs, DEFAULT_CONFIG.statsMaxAgeMs, 600000),
+    statsScanBudgetMs: positiveInteger(source.statsScanBudgetMs, DEFAULT_CONFIG.statsScanBudgetMs, 300000),
+    gitTimeoutMs: positiveInteger(source.gitTimeoutMs, DEFAULT_CONFIG.gitTimeoutMs, 60000),
+    historyCacheTtlMs: positiveInteger(source.historyCacheTtlMs, DEFAULT_CONFIG.historyCacheTtlMs, 600000),
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+function clip(value, max = 300) {
+  const text = typeof value === 'string' ? value : String(value ?? '')
+  return text.length <= max ? text : `${text.slice(0, max)}…`
+}
+
+function pathKey(value) {
+  const text = String(value)
+  if (WINDOWS) return text.split('/').join('\\').replace(/\\+$/, '').toLowerCase()
+  return text.replace(/\/+$/, '')
+}
+
+function isSameOrInside(parent, child) {
+  const left = pathKey(parent)
+  const right = pathKey(child)
+  if (left === '' || right === '') return false
+  return right === left || right.startsWith(left.endsWith(sep) ? left : `${left}${sep}`)
+}
+
+function insideNodeModules(value) {
+  const native = WINDOWS ? String(value).split('/').join('\\').toLowerCase() : String(value)
+  return WINDOWS
+    ? native.includes('\\node_modules\\') || native.endsWith('\\node_modules')
+    : native.includes('/node_modules/') || native.endsWith('/node_modules')
+}
+
+function dshHome() {
+  const configured = process.env.DSH_HOME
+  if (typeof configured === 'string' && configured.trim() !== '') return configured
+  return join(homedir(), '.dsh')
+}
+
+function agentsHome() {
+  const configured = process.env.DSH_AGENTS_HOME
+  if (typeof configured === 'string' && configured.trim() !== '') return configured
+  return join(homedir(), '.agents')
+}
+
+function stateFile() {
+  const base = process.env.LOCALAPPDATA
+    ?? (WINDOWS ? join(homedir(), 'AppData', 'Local') : join(homedir(), '.local', 'share'))
+  return join(base, 'dsh-skill-manager', 'state.json')
+}
+
+async function statSafe(path) {
+  try {
+    return await stat(path)
+  } catch {
+    return undefined
+  }
+}
+
+async function lstatSafe(path) {
+  try {
+    return await lstat(path)
+  } catch {
+    return undefined
+  }
+}
+
+async function exists(path) {
+  return (await lstatSafe(path)) !== undefined
+}
+
+/** Let the event loop run between expensive synchronous chunks. */
+function yieldLoop() {
+  return new Promise((resolve) => { setImmediate(resolve) })
+}
+
+/**
+ * Rename with a short retry. Windows returns EPERM/EBUSY for a directory that
+ * another process (indexer, antivirus, an editor) still holds a handle on; the
+ * lock usually clears within a few hundred milliseconds.
+ */
+async function renameWithRetry(from, to, attempts = 5) {
+  let lastError
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      lastError = error
+      if (error?.code !== 'EPERM' && error?.code !== 'EBUSY' && error?.code !== 'EACCES') throw error
+      await new Promise(resolve => setTimeout(resolve, 60 * (attempt + 1)))
+    }
+  }
+  throw lastError
+}
+
+/* ------------------------------------------------------------------------- */
+/* frontmatter                                                               */
+/* ------------------------------------------------------------------------- */
+
+function unquote(value) {
+  const text = value.trim()
+  if (text.length >= 2) {
+    const first = text[0]
+    const last = text[text.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return text.slice(1, -1)
+  }
+  return text
+}
+
+/** Tolerant `key: value` reader for skill frontmatter; never throws. */
+function parseFrontmatter(text) {
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/\r\n/g, '\n'))
+  if (match === null) return {}
+  const result = {}
+  let key
+  let buffer = []
+  const flush = () => {
+    if (key === undefined) return
+    result[key] = unquote(buffer.join('\n').replace(/\s+/g, ' ').trim())
+    key = undefined
+    buffer = []
+  }
+  for (const line of match[1].split('\n')) {
+    const pair = /^([A-Za-z][A-Za-z0-9_-]*):(.*)$/.exec(line)
+    if (pair !== null) {
+      flush()
+      key = pair[1]
+      // A YAML block scalar indicator (|, >, |-, >-) contributes no text.
+      buffer = /^\s*[|>][+-]?\s*$/.test(pair[2]) ? [] : [pair[2]]
+      continue
+    }
+    if (key !== undefined && /^\s+\S/.test(line)) buffer.push(line.replace(/^\s+/, ''))
+  }
+  flush()
+  return result
+}
+
+async function readSkillFrontmatter(file) {
+  const info = await statSafe(file)
+  if (info === undefined || !info.isFile()) return {}
+  if (info.size > MAX_FRONTMATTER_BYTES) return {}
+  try {
+    return parseFrontmatter(await readFile(file, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* session-log statistics engine                                             */
+/*                                                                           */
+/* A session log is an append-only sequence of Zstandard frames, one event   */
+/* per append. Node's one-shot decoder stops at the first frame, so frames   */
+/* are located by their magic and decoded one at a time. Only frames whose   */
+/* bytes contain an interesting event marker are turned into text, and only  */
+/* the matching lines are JSON-parsed.                                       */
+/* ------------------------------------------------------------------------- */
+
+function emptyStatsCache() {
+  return {
+    version: STATS_CACHE_VERSION,
+    root: '',
+    scannedAt: 0,
+    elapsedMs: 0,
+    files: {},
+  }
+}
+
+function statsFileRecord(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const size = Number.isSafeInteger(raw.size) && raw.size >= 0 ? raw.size : -1
+  const mtimeMs = Number.isSafeInteger(raw.mtimeMs) && raw.mtimeMs >= 0 ? raw.mtimeMs : -1
+  if (size < 0 || mtimeMs < 0) return undefined
+  const skills = {}
+  if (raw.skills !== null && typeof raw.skills === 'object' && !Array.isArray(raw.skills)) {
+    for (const [key, entry] of Object.entries(raw.skills)) {
+      if (key === '' || entry === null || typeof entry !== 'object') continue
+      const calls = Number.isSafeInteger(entry.calls) && entry.calls > 0 ? entry.calls : 0
+      const user = Number.isSafeInteger(entry.user) && entry.user > 0 ? entry.user : 0
+      const failed = Number.isSafeInteger(entry.failed) && entry.failed > 0 ? entry.failed : 0
+      if (calls === 0 && user === 0) continue
+      const days = {}
+      if (entry.days !== null && typeof entry.days === 'object' && !Array.isArray(entry.days)) {
+        for (const [day, count] of Object.entries(entry.days)) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isSafeInteger(count) && count > 0) days[day] = count
+        }
+      }
+      skills[key] = {
+        calls,
+        user,
+        failed,
+        firstAt: Number.isSafeInteger(entry.firstAt) && entry.firstAt > 0 ? entry.firstAt : 0,
+        lastAt: Number.isSafeInteger(entry.lastAt) && entry.lastAt > 0 ? entry.lastAt : 0,
+        days,
+      }
+    }
+  }
+  const recent = Array.isArray(raw.recent)
+    ? raw.recent.filter(item => (
+        item !== null && typeof item === 'object'
+        && typeof item.n === 'string' && item.n !== ''
+        && Number.isSafeInteger(item.t) && item.t > 0
+      )).slice(-8).map(item => ({
+        n: item.n,
+        t: item.t,
+        s: item.s === 'user' ? 'user' : 'model',
+        f: item.f === true,
+      }))
+    : []
+  return {
+    size,
+    mtimeMs,
+    bytes: Number.isSafeInteger(raw.bytes) && raw.bytes > 0 ? raw.bytes : 0,
+    frames: Number.isSafeInteger(raw.frames) && raw.frames > 0 ? raw.frames : 0,
+    offset: Number.isSafeInteger(raw.offset) && raw.offset > 0 ? raw.offset : 0,
+    sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : '',
+    cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    skills,
+    recent,
+  }
+}
+
+function normalizeStats(raw) {
+  const stats = emptyStatsCache()
+  if (raw === null || typeof raw !== 'object' || raw.version !== STATS_CACHE_VERSION) return stats
+  if (typeof raw.root === 'string') stats.root = raw.root
+  if (Number.isSafeInteger(raw.scannedAt) && raw.scannedAt > 0) stats.scannedAt = raw.scannedAt
+  if (Number.isSafeInteger(raw.elapsedMs) && raw.elapsedMs > 0) stats.elapsedMs = raw.elapsedMs
+  if (raw.files !== null && typeof raw.files === 'object' && !Array.isArray(raw.files)) {
+    for (const [path, record] of Object.entries(raw.files)) {
+      const normalized = statsFileRecord(record)
+      if (normalized !== undefined) stats.files[path] = normalized
+    }
+  }
+  return stats
+}
+
+/** Walk `<DSH_HOME>/sessions` and return every session log with size/mtime. */
+async function listSessionLogs(root) {
+  const found = []
+  const pending = [root]
+  while (pending.length > 0) {
+    const directory = pending.pop()
+    let entries
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = join(directory, entry.name)
+      if (entry.isDirectory()) {
+        pending.push(full)
+        continue
+      }
+      if (!SESSION_LOG_RE.test(entry.name)) continue
+      const info = await statSafe(full)
+      if (info === undefined || !info.isFile()) continue
+      found.push({ path: full, size: info.size, mtimeMs: Math.round(info.mtimeMs) })
+    }
+  }
+  return found
+}
+
+/**
+ * Decode the frame starting at `cursor`. Candidate boundaries come from the
+ * zstd magic; a magic occurring inside compressed data makes the first attempt
+ * fail, so the boundary widens until the frame decodes.
+ * @returns {{ bytes: Buffer, next: number }}
+ */
+function decodeFrameAt(buffer, cursor) {
+  let boundary = buffer.indexOf(ZSTD_MAGIC, cursor + 1)
+  let end = boundary === -1 ? buffer.length : boundary
+  for (;;) {
+    try {
+      const bytes = zstdDecompressSync(buffer.subarray(cursor, end))
+      return { bytes, next: end }
+    } catch (error) {
+      if (end === buffer.length) throw error
+      boundary = buffer.indexOf(ZSTD_MAGIC, end + 1)
+      end = boundary === -1 ? buffer.length : boundary
+    }
+  }
+}
+
+function localDay(time) {
+  const date = new Date(time)
+  const month = date.getMonth() + 1
+  const day = date.getDate()
+  return `${date.getFullYear()}-${month < 10 ? '0' : ''}${month}-${day < 10 ? '0' : ''}${day}`
+}
+
+function emptyFileRecord(file) {
+  return {
+    size: file.size,
+    mtimeMs: file.mtimeMs,
+    bytes: 0,
+    frames: 0,
+    offset: 0,
+    sessionId: '',
+    cwd: '',
+    title: '',
+    skills: {},
+    recent: [],
+  }
+}
+
+function touchSkill(record, name, source, time, failed) {
+  const entry = record.skills[name] ?? (record.skills[name] = { calls: 0, user: 0, failed: 0, firstAt: 0, lastAt: 0, days: {} })
+  if (source === 'user') entry.user += 1
+  else entry.calls += 1
+  if (failed === true) entry.failed += 1
+  if (entry.firstAt === 0 || time < entry.firstAt) entry.firstAt = time
+  if (time > entry.lastAt) entry.lastAt = time
+  const day = localDay(time)
+  entry.days[day] = (entry.days[day] ?? 0) + 1
+  record.recent.push({ n: name, t: time, s: source, f: failed === true })
+  if (record.recent.length > 40) record.recent.splice(0, record.recent.length - 40)
+}
+
+/**
+ * Scan one session log. With `options.previous` the scan continues after the
+ * bytes already counted (session logs are append-only), so a growing log only
+ * costs the new tail. Work yields between chunks so a large history cannot block
+ * the Host event loop.
+ * @returns {{ record: object, bytes: number, frames: number }}
+ */
+async function scanSessionLog(file, options = {}) {
+  const buffer = await readFile(file.path)
+  if (buffer.length > 512 * 1024 * 1024) throw new Error('session log is larger than 512 MiB')
+  const plain = file.path.endsWith('.jsonl') && !file.path.endsWith('.zstd')
+  const previous = options.previous
+  let record
+  let from = 0
+  if (previous !== undefined && previous !== null && previous.offset > 0 && buffer.length >= previous.offset) {
+    const boundaryOk = previous.offset === buffer.length
+      || plain
+      || buffer.subarray(previous.offset, previous.offset + 4).equals(ZSTD_MAGIC)
+    if (boundaryOk) {
+      record = structuredClone(previous)
+      record.size = file.size
+      record.mtimeMs = file.mtimeMs
+      from = previous.offset
+    }
+  }
+  if (record === undefined) {
+    record = emptyFileRecord(file)
+    from = 0
+  }
+  const pending = new Map()
+  let bytes = 0
+  let frames = 0
+  let carry = ''
+
+  const consume = (text) => {
+    const parts = (carry + text).split('\n')
+    carry = parts.pop() ?? ''
+    for (const line of parts) {
+      if (line === '') continue
+      if (!line.includes('"tool/call"') && !line.includes('skill-invocation')
+        && !line.includes('"session/title"') && !line.includes('"type":"session",')
+        && !line.includes('"tool/result"')) continue
+      // Cheap pre-filters: a tool call only matters when it is the skill tool,
+      // and a result only matters while a skill call is waiting for it.
+      if (line.includes('"tool/call"') && !line.includes('"name":"skill"')) continue
+      if (line.includes('"tool/result"')) {
+        if (pending.size === 0) continue
+        let relevant = false
+        for (const callId of pending.keys()) {
+          if (line.includes(callId)) {
+            relevant = true
+            break
+          }
+        }
+        if (!relevant) continue
+      }
+      let event
+      try {
+        event = JSON.parse(line)
+      } catch {
+        continue
+      }
+      const data = event?.data
+      if (event?.type === 'session') {
+        if (record.sessionId === '' && typeof event.id === 'string') record.sessionId = event.id
+        if (record.cwd === '' && typeof event.cwd === 'string') record.cwd = event.cwd
+        continue
+      }
+      if (event?.type === 'session/title') {
+        if (typeof data?.title === 'string' && data.title !== '') record.title = data.title
+        continue
+      }
+      if (event?.type === 'tool/call') {
+        if (data?.name !== 'skill') continue
+        let args
+        try {
+          args = JSON.parse(data.arguments ?? '{}')
+        } catch {
+          args = undefined
+        }
+        const skillName = typeof args?.name === 'string' ? args.name : ''
+        if (skillName === '') continue
+        const time = Number.isSafeInteger(event.time) ? event.time : 0
+        touchSkill(record, skillName, 'model', time, false)
+        if (typeof data.callId === 'string') pending.set(data.callId, { skill: skillName, time })
+        continue
+      }
+      if (event?.type === 'tool/result') {
+        const callId = data?.message?.toolCallId ?? data?.message?.source?.callId
+        if (typeof callId !== 'string') continue
+        const call = pending.get(callId)
+        if (call === undefined) continue
+        pending.delete(callId)
+        const content = JSON.stringify(data?.message?.content ?? '')
+        if (!content.includes('<skill_content')) {
+          const entry = record.skills[call.skill]
+          if (entry !== undefined) {
+            entry.failed += 1
+            const recent = record.recent
+            for (let index = recent.length - 1; index >= 0; index -= 1) {
+              if (recent[index].n === call.skill && recent[index].t === call.time) {
+                recent[index].f = true
+                break
+              }
+            }
+          }
+        }
+        continue
+      }
+      if (event?.type === 'user/message' && data?.source?.kind === 'skill-invocation') {
+        const skillName = typeof data.source.name === 'string' ? data.source.name : ''
+        if (skillName === '') continue
+        const time = Number.isSafeInteger(event.time) ? event.time : 0
+        touchSkill(record, skillName, 'user', time, false)
+      }
+    }
+  }
+
+  if (plain) {
+    const tail = buffer.subarray(from)
+    bytes += tail.length
+    if (tail.length > 0) consume(tail.toString('utf8'))
+  } else {
+    let cursor = from
+    while (cursor < buffer.length) {
+      if (options?.signal?.aborted === true) throw new Error('aborted')
+      const frame = decodeFrameAt(buffer, cursor)
+      cursor = frame.next
+      frames += 1
+      bytes += frame.bytes.length
+      if (STAT_MARKERS.some(marker => frame.bytes.includes(marker))) consume(frame.bytes.toString('utf8'))
+      if (frames % 800 === 0) {
+        await yieldLoop()
+        if (options?.deadline !== undefined && Date.now() > options.deadline) {
+          throw new Error('stats scan exceeded its time budget')
+        }
+      }
+    }
+  }
+  if (carry.trim() !== '' && carry.includes('"type"')) consume('\n')
+
+  // Skill calls without a paired result never resolved; nothing to undo.
+  record.bytes += bytes
+  record.frames += frames
+  record.offset = buffer.length
+  record.size = file.size
+  record.mtimeMs = file.mtimeMs
+  return { record, bytes, frames }
+}
+
+/**
+ * Aggregate per-file records into the payload the browser half consumes.
+ * Work is proportional to the number of files, not log size.
+ */
+function aggregateStats(cache) {
+  const skills = new Map()
+  const byDay = {}
+  const workspaces = {}
+  const recent = []
+  const failures = []
+  let modelCalls = 0
+  let userCalls = 0
+  let failed = 0
+  let firstAt = 0
+  let lastAt = 0
+  let sessionsWithLoads = 0
+  let sessionsTotal = 0
+  let bytes = 0
+  const keepDay = new Date()
+  keepDay.setDate(keepDay.getDate() - 60)
+  const oldestDay = `${keepDay.getFullYear()}-${String(keepDay.getMonth() + 1).padStart(2, '0')}-${String(keepDay.getDate()).padStart(2, '0')}`
+
+  for (const record of Object.values(cache.files)) {
+    sessionsTotal += 1
+    bytes += record.bytes ?? 0
+    let fileLoads = 0
+    for (const [skillName, entry] of Object.entries(record.skills)) {
+      let skill = skills.get(skillName)
+      if (skill === undefined) {
+        skill = {
+          name: skillName,
+          total: 0,
+          attempts: 0,
+          model: 0,
+          user: 0,
+          failed: 0,
+          sessions: 0,
+          firstAt: 0,
+          lastAt: 0,
+          days: {},
+          workspaces: {},
+          recent: [],
+        }
+        skills.set(skillName, skill)
+      }
+      const attempts = entry.calls + entry.user
+      const count = Math.max(0, entry.calls - entry.failed) + entry.user
+      skill.total += count
+      skill.attempts += attempts
+      skill.model += entry.calls
+      skill.user += entry.user
+      skill.failed += entry.failed
+      skill.sessions += 1
+      if (entry.firstAt > 0 && (skill.firstAt === 0 || entry.firstAt < skill.firstAt)) skill.firstAt = entry.firstAt
+      if (entry.lastAt > skill.lastAt) skill.lastAt = entry.lastAt
+      for (const [day, value] of Object.entries(entry.days)) {
+        if (day >= oldestDay) skill.days[day] = (skill.days[day] ?? 0) + value
+      }
+      const workspace = record.cwd === '' ? '(unknown)' : record.cwd
+      if (count > 0) {
+        skill.workspaces[workspace] = (skill.workspaces[workspace] ?? 0) + count
+        workspaces[workspace] = (workspaces[workspace] ?? 0) + count
+      }
+      fileLoads += count
+      modelCalls += entry.calls
+      userCalls += entry.user
+      failed += entry.failed
+      if (entry.firstAt > 0 && (firstAt === 0 || entry.firstAt < firstAt)) firstAt = entry.firstAt
+      if (entry.lastAt > lastAt) lastAt = entry.lastAt
+      for (const [day, value] of Object.entries(entry.days)) {
+        if (day < oldestDay) continue
+        byDay[day] = (byDay[day] ?? 0) + value
+      }
+    }
+    if (fileLoads > 0) sessionsWithLoads += 1
+    for (const item of record.recent) {
+      const entry = {
+        name: item.n,
+        time: item.t,
+        source: item.s === 'user' ? 'user' : 'model',
+        failed: item.f === true,
+        sessionId: record.sessionId,
+        title: record.title,
+        cwd: record.cwd,
+      }
+      recent.push(entry)
+      if (entry.failed === true) failures.push(entry)
+      const skill = skills.get(item.n)
+      if (skill !== undefined) skill.recent.push(entry)
+    }
+  }
+
+  recent.sort((left, right) => right.time - left.time)
+  const trimmedRecent = recent.slice(0, 24)
+  failures.sort((left, right) => right.time - left.time)
+  const trimmedFailures = failures.slice(0, 30)
+
+  const ordered = [...skills.values()]
+    .map((skill) => {
+      const workspaceList = Object.entries(skill.workspaces)
+        .map(([cwd, count]) => ({ cwd, count }))
+        .sort((left, right) => right.count - left.count)
+        .slice(0, 5)
+      skill.recent.sort((left, right) => right.time - left.time)
+      return {
+        ...skill,
+        workspaces: workspaceList,
+        recent: skill.recent.slice(0, 24),
+      }
+    })
+    .sort((left, right) => right.total - left.total || right.lastAt - left.lastAt || left.name.localeCompare(right.name))
+
+  const skillMap = {}
+  for (const entry of ordered) skillMap[entry.name] = entry
+
+  return {
+    totals: {
+      loads: modelCalls - failed + userCalls,
+      attempts: modelCalls + userCalls,
+      model: modelCalls,
+      user: userCalls,
+      failed,
+      skillsUsed: ordered.filter(entry => entry.total > 0).length,
+      skillsTried: ordered.length,
+      sessionsWithLoads,
+      sessionsTotal,
+      firstAt,
+      lastAt,
+      bytes,
+    },
+    byDay,
+    top: ordered.slice(0, 12),
+    recent: trimmedRecent,
+    failures: trimmedFailures,
+    workspaces: Object.entries(workspaces)
+      .map(([cwd, count]) => ({ cwd, count }))
+      .sort((left, right) => right.count - left.count)
+      .slice(0, 8),
+    skills: skillMap,
+  }
+}
+
+function zeroUsage() {
+  return {
+    total: 0,
+    model: 0,
+    user: 0,
+    failed: 0,
+    sessions: 0,
+    firstAt: 0,
+    lastAt: 0,
+    days: {},
+    workspaces: [],
+    recent: [],
+  }
+}
+
+/**
+ * Statistics engine: refreshes the per-file cache on demand, never blocks a
+ * request on a scan, and persists the cache so a restart starts warm.
+ */
+function createStatsEngine(config, ensureLoaded, getState, persist) {
+  const run = {
+    phase: 'idle',
+    startedAt: 0,
+    finishedAt: 0,
+    done: 0,
+    total: 0,
+    scanned: 0,
+    bytes: 0,
+    error: null,
+    warnings: [],
+  }
+  let aggregate = null
+  let aggregateKey = ''
+  let running = null
+  let lastCheck = 0
+
+  const root = () => join(dshHome(), 'sessions')
+
+  const status = () => {
+    if (run.phase === 'building') return 'building'
+    if (run.phase === 'error') return 'error'
+    return getState().stats.scannedAt > 0 ? 'ready' : 'empty'
+  }
+
+  const snapshot = () => {
+    const cache = getState().stats
+    const key = `${cache.scannedAt}|${cache.elapsedMs}|${Object.keys(cache.files).length}`
+    if (aggregate === null || aggregateKey !== key) {
+      aggregate = aggregateStats(cache)
+      aggregateKey = key
+    }
+    return {
+      status: status(),
+      progress: run.phase === 'building'
+        ? { done: run.done, total: run.total, startedAt: run.startedAt }
+        : null,
+      scan: {
+        root: root(),
+        files: Object.keys(cache.files).length,
+        scannedAt: cache.scannedAt,
+        elapsedMs: cache.elapsedMs,
+        error: run.error,
+        warnings: run.warnings.slice(0, 8),
+      },
+      ...aggregate,
+    }
+  }
+
+  const schedule = () => {
+    if (running !== null) return running
+    const started = Date.now()
+    running = (async () => {
+      // The state file must be loaded before the cache is read or written.
+      const state = await ensureLoaded()
+      run.error = null
+      run.warnings = []
+      let files
+      try {
+        files = await listSessionLogs(root())
+      } catch (error) {
+        run.phase = 'error'
+        run.error = `could not list session logs: ${clip(error, 200)}`
+        return
+      }
+      const sessionRoot = root()
+      const present = new Set(files.map(file => file.path))
+      let changed = false
+      for (const path of Object.keys(state.stats.files)) {
+        if (!present.has(path)) {
+          delete state.stats.files[path]
+          changed = true
+        }
+      }
+      const stale = files.filter((file) => {
+        const known = state.stats.files[file.path]
+        return known === undefined || known.size !== file.size || known.mtimeMs !== file.mtimeMs
+      })
+      run.done = 0
+      run.total = stale.length
+      run.scanned = 0
+      run.bytes = 0
+      if (stale.length === 0) {
+        state.stats.root = sessionRoot
+        if (state.stats.scannedAt === 0) state.stats.scannedAt = Date.now()
+        run.phase = 'ready'
+        run.finishedAt = Date.now()
+        if (changed) {
+          try {
+            await persist()
+          } catch (error) {
+            run.warnings.push(`could not save the statistics cache: ${clip(error, 160)}`)
+          }
+        }
+        return
+      }
+      run.phase = 'building'
+      run.startedAt = started
+      const deadline = started + config.statsScanBudgetMs
+      for (let index = 0; index < stale.length; index += 1) {
+        if (Date.now() > deadline) {
+          run.warnings.push(`stopped after ${index}/${stale.length} changed logs (time budget)`)
+          break
+        }
+        const file = stale[index]
+        try {
+          const previous = state.stats.files[file.path]
+          let result
+          try {
+            result = await scanSessionLog(file, { previous })
+          } catch (error) {
+            // A rewritten or truncated log cannot be continued; rebuild it.
+            if (previous === undefined) throw error
+            result = await scanSessionLog(file)
+          }
+          state.stats.files[file.path] = result.record
+          run.bytes += result.bytes
+          run.scanned += 1
+          changed = true
+        } catch (error) {
+          run.warnings.push(`skipped ${clip(basename(file.path), 120)}: ${clip(error, 160)}`)
+        }
+        run.done = index + 1
+        if (index % 3 === 2) await yieldLoop()
+      }
+      state.stats.root = sessionRoot
+      state.stats.scannedAt = Date.now()
+      state.stats.elapsedMs = Date.now() - started
+      run.phase = 'ready'
+      run.finishedAt = Date.now()
+      if (changed) {
+        try {
+          await persist()
+        } catch (error) {
+          run.warnings.push(`could not save the statistics cache: ${clip(error, 160)}`)
+        }
+      }
+    })().catch((error) => {
+      run.phase = 'error'
+      run.error = clip(error, 300)
+    }).finally(() => {
+      running = null
+      lastCheck = Date.now()
+      aggregate = null
+    })
+    return running
+  }
+
+  /** Cheap staleness check: re-list logs and rescan only what changed. */
+  const refresh = (options = {}) => {
+    const force = options.force === true
+    if (running !== null) return running
+    if (!force && Date.now() - lastCheck < config.statsMaxAgeMs) return Promise.resolve()
+    lastCheck = Date.now()
+    return schedule()
+  }
+
+  /** Kick a refresh after boot without delaying plugin activation. */
+  const warm = () => {
+    const timer = setTimeout(() => { void refresh({ force: false }) }, 1200)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearTimeout(timer)
+  }
+
+  return { snapshot, refresh, warm, scanRoot: root }
+}
+
+/* ------------------------------------------------------------------------- */
+/* persisted state (archive manifest + statistics cache)                     */
+/* ------------------------------------------------------------------------- */
+
+function emptyState() {
+  return {
+    version: 2,
+    roots: [],
+    archive: [],
+    stats: emptyStatsCache(),
+  }
+}
+
+function normalizeArchiveRecord(raw) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const archivePath = typeof raw.archivePath === 'string' ? raw.archivePath : ''
+  const root = typeof raw.root === 'string' ? raw.root : ''
+  if (archivePath === '' || root === '' || !isAbsolute(archivePath)) return undefined
+  const kind = raw.kind === 'bundle' ? 'bundle' : (raw.kind === 'flat' ? 'flat' : undefined)
+  if (kind === undefined) return undefined
+  return {
+    id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : randomUUID(),
+    name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : basename(archivePath),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    whenToUse: typeof raw.whenToUse === 'string' ? raw.whenToUse : '',
+    source: typeof raw.source === 'string' ? raw.source : 'custom',
+    provider: typeof raw.provider === 'string' ? raw.provider : 'filesystem',
+    kind,
+    root,
+    /** The instruction file path the skill had before archiving (for display). */
+    path: typeof raw.path === 'string' ? raw.path : '',
+    /** Where the archived copy lives now. */
+    archivePath,
+    /** Where a restore puts it back. */
+    restoreTo: typeof raw.restoreTo === 'string' && raw.restoreTo !== '' ? raw.restoreTo : '',
+    /** Junction/symlink entries that resolved to this skill when it was archived. */
+    linkedFrom: Array.isArray(raw.linkedFrom)
+      ? [...new Set(raw.linkedFrom.filter(entry => typeof entry === 'string' && entry !== '' && isAbsolute(entry)))]
+      : [],
+    archivedAt: Number.isSafeInteger(raw.archivedAt) && raw.archivedAt > 0 ? raw.archivedAt : 0,
+    mtimeMs: Number.isSafeInteger(raw.mtimeMs) && raw.mtimeMs > 0 ? raw.mtimeMs : 0,
+    size: Number.isSafeInteger(raw.size) && raw.size >= 0 ? raw.size : 0,
+  }
+}
+
+function normalizeState(raw) {
+  const state = emptyState()
+  if (raw === null || typeof raw !== 'object') return state
+  if (Array.isArray(raw.roots)) {
+    const seen = new Set()
+    for (const entry of raw.roots) {
+      if (entry === null || typeof entry !== 'object') continue
+      const path = typeof entry.path === 'string' ? entry.path : ''
+      if (path === '' || !isAbsolute(path)) continue
+      const key = pathKey(path)
+      if (seen.has(key)) continue
+      seen.add(key)
+      state.roots.push({ path, source: typeof entry.source === 'string' ? entry.source : 'custom' })
+    }
+  }
+  if (Array.isArray(raw.archive)) {
+    const seen = new Set()
+    for (const entry of raw.archive) {
+      const record = normalizeArchiveRecord(entry)
+      if (record === undefined) continue
+      const key = pathKey(record.archivePath)
+      if (seen.has(key)) continue
+      seen.add(key)
+      state.archive.push(record)
+    }
+  }
+  state.stats = normalizeStats(raw.stats)
+  return state
+}
+
+async function loadState() {
+  const file = stateFile()
+  let text
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { state: emptyState(), file, error: null, created: true }
+    return { state: emptyState(), file, error: `state file is unreadable: ${clip(error)}`, created: false }
+  }
+  try {
+    return { state: normalizeState(JSON.parse(text)), file, error: null, created: false }
+  } catch (error) {
+    return { state: emptyState(), file, error: `state file is not valid JSON: ${clip(error)}`, created: false }
+  }
+}
+
+async function saveState(state) {
+  const file = stateFile()
+  await mkdir(dirname(file), { recursive: true })
+  const body = {
+    version: 2,
+    roots: state.roots,
+    archive: state.archive,
+    stats: state.stats,
+  }
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temporary, `${JSON.stringify(body)}\n`, 'utf8')
+  await rename(temporary, file)
+  return file
+}
+
+/* ------------------------------------------------------------------------- */
+/* category                                                                  */
+/* ------------------------------------------------------------------------- */
+
+function matchCategory(haystack) {
+  if (haystack === '') return undefined
+  const text = haystack.toLowerCase()
+  for (const rule of CATEGORY_MATCHERS) {
+    for (const test of rule.tests) {
+      if (test(text)) return rule.key
+    }
+  }
+  return undefined
+}
+
+function categoryOf(summary, frontmatter) {
+  const declared = typeof frontmatter?.category === 'string' ? frontmatter.category.trim().toLowerCase() : ''
+  if (declared !== '') {
+    const aliased = CATEGORY_ALIASES.get(declared)
+    if (aliased !== undefined) return aliased
+    if (CATEGORY_ALIASES.has(declared)) return CATEGORY_ALIASES.get(declared)
+  }
+  const byName = matchCategory(String(summary.name ?? ''))
+  if (byName !== undefined) return byName
+  const prose = `${summary.description ?? ''}\n${summary.whenToUse ?? ''}`
+  return matchCategory(prose) ?? 'other'
+}
+
+/* ------------------------------------------------------------------------- */
+/* catalog                                                                   */
+/* ------------------------------------------------------------------------- */
+
+/** Live agents with a session cwd, de-duplicated by cwd (first agent wins). */
+function agentScopes(ctx) {
+  const scopes = []
+  try {
+    const registry = ctx.get('agents')
+    if (registry === null || typeof registry !== 'object' || typeof registry.list !== 'function') return scopes
+    const seen = new Set()
+    for (const agent of registry.list()) {
+      const cwd = typeof agent?.session?.header?.cwd === 'string' ? agent.session.header.cwd : ''
+      if (cwd === '') continue
+      const key = pathKey(cwd)
+      if (seen.has(key)) continue
+      seen.add(key)
+      scopes.push({ agent, cwd })
+    }
+  } catch {
+    return scopes
+  }
+  return scopes
+}
+
+function summarizeSource(summary) {
+  const source = typeof summary.source === 'string' && summary.source !== '' ? summary.source : 'custom'
+  return source
+}
+
+/** Coarse source classes understood by the browser half. */
+const SOURCE_KINDS = {
+  'user-dsh': 'user',
+  'user-agents': 'shared',
+  'project-dsh': 'project',
+  'project-agents': 'projectShared',
+  custom: 'custom',
+  bundled: 'bundled',
+  runtime: 'plugin',
+}
+
+function sourceKindOf(source) {
+  return SOURCE_KINDS[source] ?? 'unknown'
+}
+
+/** `…/node_modules/@scope/pkg/...` -> `@scope/pkg`; empty when not packaged. */
+function packageNameFromPath(path) {
+  if (typeof path !== 'string' || path === '') return ''
+  const parts = path.split(/[\\/]+/)
+  const index = parts.lastIndexOf('node_modules')
+  if (index === -1 || index >= parts.length - 1) return ''
+  const first = parts[index + 1]
+  if (first.startsWith('@') && index + 2 < parts.length) return `${first}/${parts[index + 2]}`
+  return first
+}
+
+/** Short human label for a skill root: `data/skills`, `skills-src`, … */
+function rootHint(root) {
+  if (typeof root !== 'string' || root === '') return ''
+  const parts = root.split(/[\\/]+/).filter(part => part !== '')
+  if (parts.length === 0) return root
+  const base = parts[parts.length - 1]
+  const parent = parts[parts.length - 2]
+  if (base.toLowerCase() === 'skills' && parent !== undefined && parent !== '') return `${parent}/skills`
+  return base
+}
+
+/**
+ * Where a skill actually lives: raw source class, real root, a short root or
+ * package label, and (for junctioned skills) the links pointing at it. The
+ * registry reports resolved paths, so a skill inside a junctioned directory
+ * would otherwise look like it comes from somewhere else.
+ */
+async function describeSourceInfo(state, summary, layout) {
+  const source = summarizeSource(summary)
+  let kind = sourceKindOf(source)
+  const provider = typeof summary.provider === 'string' ? summary.provider : ''
+  if (layout === undefined) {
+    const named = provider !== '' && provider !== 'runtime'
+    return {
+      kind: named ? 'plugin' : 'bundled',
+      root: '',
+      hint: named ? provider : '',
+      packageName: '',
+      linkedFrom: [],
+    }
+  }
+  const packageName = packageNameFromPath(layout.root)
+  let linkedFrom = []
+  if (packageName !== '') {
+    kind = 'package'
+  } else {
+    linkedFrom = await findSourceLinks(state, String(summary.name), layout)
+    if (kind === 'bundled') kind = 'plugin'
+  }
+  return {
+    kind,
+    root: layout.root,
+    hint: packageName !== '' ? packageName.split('/').pop() : rootHint(layout.root),
+    packageName,
+    linkedFrom,
+  }
+}
+
+/** Same descriptor for an archived record (its files now live in `_archived`). */
+function sourceInfoForArchive(record) {
+  const source = typeof record.source === 'string' ? record.source : ''
+  let kind = sourceKindOf(source)
+  const packageName = packageNameFromPath(record.path ?? '')
+  if (packageName !== '') kind = 'package'
+  const provider = typeof record.provider === 'string' ? record.provider : ''
+  if (kind === 'bundled') kind = provider !== '' && provider !== 'runtime' ? 'plugin' : 'bundled'
+  return {
+    kind,
+    root: typeof record.root === 'string' ? record.root : '',
+    hint: packageName !== '' ? packageName.split('/').pop() : rootHint(record.root ?? ''),
+    packageName,
+    linkedFrom: Array.isArray(record.linkedFrom) ? record.linkedFrom.slice() : [],
+  }
+}
+
+/** Junction/symlink entries in other known roots that resolve to this skill. */
+async function findSourceLinks(state, name, layout) {
+  const target = layout.kind === 'bundle' ? layout.directory : layout.file
+  let targetKey
+  try {
+    targetKey = pathKey(await realpath(target))
+  } catch {
+    return []
+  }
+  const roots = new Map()
+  for (const root of [...state.roots, ...defaultRoots()]) roots.set(pathKey(root.path), root.path)
+  const links = []
+  for (const root of roots.values()) {
+    if (pathKey(root) === pathKey(layout.root)) continue
+    const candidate = join(root, layout.kind === 'bundle' ? name : `${name}.md`)
+    const info = await lstatSafe(candidate)
+    if (info === undefined || !info.isSymbolicLink()) continue
+    try {
+      if (pathKey(await realpath(candidate)) === targetKey) links.push(candidate)
+    } catch {
+      // Dangling link: not a route to this skill.
+    }
+  }
+  return links
+}
+
+function mergeSnapshot(index, snapshot) {
+  for (const summary of snapshot?.skills ?? []) {
+    if (summary === null || typeof summary !== 'object') continue
+    const skillName = typeof summary.name === 'string' ? summary.name : ''
+    if (skillName === '' || index.has(skillName)) continue
+    index.set(skillName, summary)
+  }
+}
+
+/**
+ * Read the live catalog. With live agents the snapshot is scoped per agent so
+ * preset-layer skills are included; without one the global layer is read.
+ */
+async function collectCatalog(ctx, config, signal) {
+  const index = new Map()
+  const warnings = []
+  const scopes = agentScopes(ctx).slice(0, config.maxAgents)
+  let complete = true
+  let scopeKind = 'global'
+
+  const readOne = async (cwd, scope) => {
+    const timeout = AbortSignal.timeout(config.snapshotTimeoutMs)
+    const options = { cwd, scope, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) }
+    try {
+      const snapshot = await ctx.skills.snapshot(options)
+      if (snapshot === null || typeof snapshot !== 'object') {
+        warnings.push(`snapshot for ${clip(cwd ?? '(global)', 160)} returned no observation`)
+        complete = false
+        return
+      }
+      if (snapshot.complete === false) complete = false
+      mergeSnapshot(index, snapshot)
+    } catch (error) {
+      complete = false
+      warnings.push(`skill discovery failed for ${clip(cwd ?? '(global)', 160)}: ${clip(error, 200)}`)
+    }
+  }
+
+  if (scopes.length > 0) {
+    scopeKind = 'agents'
+    for (const scope of scopes) await readOne(scope.cwd, scope.agent)
+  } else {
+    await readOne(undefined, undefined)
+  }
+
+  return { skills: [...index.values()], complete, warnings, scopeKind, scopes: scopes.map(scope => scope.cwd) }
+}
+
+/** Whether this plugin may move the skill's files. */
+function isArchivable(summary, layout) {
+  if (layout === undefined) return false
+  if (!FILESYSTEM_SOURCES.has(summarizeSource(summary))) return false
+  if (!isAbsolute(layout.root)) return false
+  if (insideNodeModules(layout.root)) return false
+  return true
+}
+
+/**
+ * Derive the on-disk layout of a discovered skill:
+ *   bundle -> <root>/<name>/SKILL.md
+ *   flat   -> <root>/<name>.md
+ */
+function describeLayout(path) {
+  if (typeof path !== 'string' || path === '' || !isAbsolute(path)) return undefined
+  const file = basename(path)
+  const lower = file.toLowerCase()
+  if (lower === 'skill.md') {
+    const directory = dirname(path)
+    return { kind: 'bundle', file: path, directory, root: dirname(directory) }
+  }
+  if (lower.endsWith('.md')) {
+    return { kind: 'flat', file: path, directory: dirname(path), root: dirname(path) }
+  }
+  return undefined
+}
+
+/**
+ * Find junction/symlink entries under known skill roots that resolve to the
+ * same real path as `targetPath`. The registry reports resolved paths, so a
+ * junctioned skill is archived by moving the REAL directory; these links are
+ * recorded so that a permanent delete can clean up the dangling link afterwards,
+ * and so the panel can explain where else the skill is reachable from.
+ */
+async function findLinkEntries(targetPath, entryName, state) {
+  let resolved
+  try {
+    resolved = pathKey(await realpath(targetPath))
+  } catch {
+    return []
+  }
+  const roots = new Set()
+  for (const root of state.roots) roots.add(root.path)
+  for (const root of defaultRoots()) roots.add(root.path)
+  const found = []
+  for (const root of roots) {
+    const linkPath = join(root, entryName)
+    const info = await lstatSafe(linkPath)
+    if (info === undefined || !info.isSymbolicLink()) continue
+    let linkReal
+    try {
+      linkReal = pathKey(await realpath(linkPath))
+    } catch {
+      continue
+    }
+    if (linkReal === resolved) found.push({ root, linkPath })
+  }
+  return found
+}
+
+/** Remove a link left dangling by a permanent delete. */
+async function pruneDanglingLinks(paths) {
+  const removed = []
+  for (const path of paths) {
+    if (typeof path !== 'string' || path === '' || !isAbsolute(path)) continue
+    const info = await lstatSafe(path)
+    if (info === undefined || !info.isSymbolicLink()) continue
+    try {
+      await stat(path)
+      continue
+    } catch {
+      // Dangling: fall through and unlink.
+    }
+    try {
+      await unlink(path)
+      removed.push(path)
+    } catch {
+      // A locked link is left for the user to handle.
+    }
+  }
+  return removed
+}
+
+/* ------------------------------------------------------------------------- */
+/* archive scanning                                                          */
+/* ------------------------------------------------------------------------- */
+
+function defaultRoots() {
+  return [
+    { path: join(dshHome(), 'skills'), source: 'user-dsh' },
+    { path: join(agentsHome(), 'skills'), source: 'user-agents' },
+  ]
+}
+
+function rememberRoot(state, path, source) {
+  if (typeof path !== 'string' || path === '' || !isAbsolute(path)) return false
+  const key = pathKey(path)
+  if (state.roots.some(root => pathKey(root.path) === key)) return false
+  state.roots.push({ path, source: typeof source === 'string' ? source : 'custom' })
+  return true
+}
+
+/**
+ * List archived entries under every known root, then reconcile them with the
+ * manifest. A scan-only entry (manifest lost, files moved by hand) is kept so
+ * the Archived view stays truthful and can restore or delete it.
+ */
+async function listArchived(state) {
+  const records = new Map()
+  for (const record of state.archive) records.set(pathKey(record.archivePath), record)
+  const missing = new Set()
+
+  const roots = new Map()
+  for (const root of [...state.roots, ...defaultRoots()]) {
+    const key = pathKey(root.path)
+    if (!roots.has(key)) roots.set(key, { path: root.path, source: root.source })
+  }
+
+  for (const root of roots.values()) {
+    const directory = join(root.path, ARCHIVE_DIR)
+    let entries
+    try {
+      entries = await readdir(directory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const full = join(directory, entry.name)
+      let layout
+      if (entry.isDirectory()) {
+        layout = { kind: 'bundle', file: join(full, 'SKILL.md'), root: root.path }
+      } else if (entry.isSymbolicLink()) {
+        // An archived junction/symlink still counts as a bundle when it points at a directory.
+        const target = await statSafe(full)
+        if (target !== undefined && target.isDirectory()) {
+          layout = { kind: 'bundle', file: join(full, 'SKILL.md'), root: root.path }
+        } else if (entry.name.toLowerCase().endsWith('.md')) {
+          layout = { kind: 'flat', file: full, root: root.path }
+        }
+      } else if (entry.name.toLowerCase().endsWith('.md')) {
+        layout = { kind: 'flat', file: full, root: root.path }
+      }
+      if (layout === undefined) continue
+      const info = await statSafe(layout.file)
+      const key = pathKey(full)
+      const known = records.get(key)
+      if (known !== undefined) {
+        if (info === undefined) missing.add(key)
+        else known.size = info.size
+        continue
+      }
+      const frontmatter = info === undefined ? {} : await readSkillFrontmatter(layout.file)
+      const recordName = typeof frontmatter.name === 'string' && frontmatter.name !== ''
+        ? frontmatter.name
+        : (layout.kind === 'bundle' ? entry.name : entry.name.replace(/\.md$/i, ''))
+      const originalPath = layout.kind === 'bundle'
+        ? join(root.path, entry.name, 'SKILL.md')
+        : join(root.path, entry.name)
+      records.set(key, {
+        id: randomUUID(),
+        name: recordName,
+        description: typeof frontmatter.description === 'string' ? frontmatter.description : '',
+        whenToUse: typeof frontmatter.whenToUse === 'string' ? frontmatter.whenToUse : '',
+        source: root.source,
+        provider: 'filesystem',
+        kind: layout.kind,
+        root: root.path,
+        path: originalPath,
+        archivePath: full,
+        restoreTo: layout.kind === 'bundle' ? join(root.path, entry.name) : originalPath,
+        linkedFrom: [],
+        archivedAt: info === undefined ? 0 : Math.round(info.mtimeMs),
+        mtimeMs: info === undefined ? 0 : Math.round(info.mtimeMs),
+        size: info === undefined ? 0 : info.size,
+        scanned: true,
+      })
+    }
+  }
+
+  for (const [key, record] of records) {
+    if (missing.has(key)) record.missing = true
+  }
+
+  // Adopt scan-only discoveries into the manifest so restore/delete can address
+  // them, and drop the transient scan/missing markers from the persisted shape.
+  const before = JSON.stringify(state.archive)
+  state.archive = [...records.values()].map((record) => {
+    const copy = { ...record }
+    delete copy.scanned
+    delete copy.missing
+    return copy
+  })
+  const changed = JSON.stringify(state.archive) !== before
+  return { records: [...records.values()], changed }
+}
+
+/* ------------------------------------------------------------------------- */
+/* inventory                                                                 */
+/* ------------------------------------------------------------------------- */
+
+async function enrichSkill(state, summary, usage, frontmatter) {
+  const path = typeof summary.path === 'string' ? summary.path : ''
+  const layout = describeLayout(path)
+  const info = layout === undefined ? undefined : await statSafe(layout.file)
+  const skillName = String(summary.name)
+  const sourceInfo = await describeSourceInfo(state, summary, layout)
+  return {
+    name: skillName,
+    description: typeof summary.description === 'string' ? summary.description : '',
+    whenToUse: typeof summary.whenToUse === 'string' ? summary.whenToUse : '',
+    source: summarizeSource(summary),
+    sourceInfo,
+    provider: typeof summary.provider === 'string' ? summary.provider : '',
+    path,
+    kind: layout?.kind ?? 'virtual',
+    root: layout?.root ?? '',
+    directory: layout?.directory ?? '',
+    archiveRoot: layout === undefined ? '' : join(layout.root, ARCHIVE_DIR),
+    archivable: isArchivable(summary, layout),
+    invocation: {
+      model: summary.invocation?.modelInvocable !== false,
+      user: summary.invocation?.userInvocable !== false,
+    },
+    category: categoryOf(summary, frontmatter),
+    declaredCategory: typeof frontmatter?.category === 'string' ? frontmatter.category : '',
+    mtimeMs: info === undefined ? 0 : Math.round(info.mtimeMs),
+    birthtimeMs: info === undefined ? 0 : Math.round(info.birthtimeMs ?? 0),
+    size: info === undefined ? 0 : info.size,
+    usage,
+  }
+}
+
+function countByCategory(skills) {
+  const counts = Object.fromEntries(CATEGORY_KEYS.map(key => [key, 0]))
+  for (const skill of skills) counts[skill.category] = (counts[skill.category] ?? 0) + 1
+  return counts
+}
+
+function countBySource(skills) {
+  const counts = {}
+  for (const key of SOURCE_KEYS) counts[key] = 0
+  for (const skill of skills) counts[skill.source] = (counts[skill.source] ?? 0) + 1
+  return counts
+}
+
+async function buildInventory(ctx, config, state, stats, options) {
+  const catalog = await collectCatalog(ctx, config, options?.signal)
+  const skills = []
+  let rootsChanged = false
+  const usageMap = stats.skills ?? {}
+
+  for (const summary of catalog.skills) {
+    const skillName = String(summary.name)
+    const frontmatter = typeof summary.path === 'string' && summary.path !== ''
+      ? await readSkillFrontmatter(summary.path)
+      : {}
+    const usage = usageMap[skillName] ?? zeroUsage()
+    const skill = await enrichSkill(state, summary, usage, frontmatter)
+    if (skill.root !== '') rootsChanged = rememberRoot(state, skill.root, skill.source) || rootsChanged
+    skills.push(skill)
+  }
+
+  const archivedScan = await listArchived(state)
+  const archived = archivedScan.records
+  if (archivedScan.changed) rootsChanged = true
+  for (const record of archived) {
+    record.category = categoryOf(record)
+    record.usage = usageMap[record.name] ?? zeroUsage()
+    record.sourceInfo = sourceInfoForArchive(record)
+    rootsChanged = rememberRoot(state, record.root, record.source) || rootsChanged
+  }
+
+  if (rootsChanged) {
+    try {
+      await saveState(state)
+    } catch {
+      // Persisting the root list is an optimization; the inventory stays valid.
+    }
+  }
+
+  return {
+    ok: true,
+    generatedAt: Date.now(),
+    stateFile: stateFile(),
+    catalog: {
+      complete: catalog.complete,
+      scope: catalog.scopeKind,
+      scopes: catalog.scopes,
+      warnings: catalog.warnings,
+    },
+    skills: skills.sort((left, right) => left.name.localeCompare(right.name)),
+    archived: archived.sort((left, right) => right.archivedAt - left.archivedAt),
+    roots: state.roots,
+    stats: {
+      ...stats,
+      // The per-skill map is already attached to each row; keep the payload small.
+      skills: undefined,
+    },
+    files: {
+      stateFile: stateFile(),
+    },
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* action handling                                                           */
+/* ------------------------------------------------------------------------- */
+
+function json(body, status = 200) {
+  return Response.json(body, { status, headers: NO_STORE })
+}
+
+function fail(error) {
+  if (error instanceof ApiError) {
+    return json({ ok: false, code: error.code, error: error.message }, error.status)
+  }
+  const message = clip(error instanceof Error ? error.message : String(error))
+  return json({ ok: false, code: 'INTERNAL', error: message }, 500)
+}
+
+async function readBody(request) {
+  let body
+  try {
+    body = await request.json()
+  } catch {
+    throw new ApiError(400, 'BAD_JSON', 'request body must be a JSON object')
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ApiError(400, 'BAD_JSON', 'request body must be a JSON object')
+  }
+  return body
+}
+
+function requireName(value) {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > 200) {
+    throw new ApiError(422, 'INVALID_NAME', 'a skill name is required')
+  }
+  return value.trim()
+}
+
+function uniqueArchiveName(name, attempt) {
+  if (attempt === 0) return name
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+  const suffix = `--${stamp}-${attempt}`
+  const lower = name.toLowerCase()
+  if (lower.endsWith('.md')) return `${name.slice(0, -3)}${suffix}.md`
+  return `${name}${suffix}`
+}
+
+/**
+ * Archive one skill: validate it against a fresh catalog, then move only its
+ * own directory (bundle) or flat file into `<root>/_archived/`.
+ */
+async function actionArchive(ctx, config, state, body) {
+  const skillName = requireName(body.name)
+  const catalog = await collectCatalog(ctx, config)
+  const summary = catalog.skills.find(entry => entry.name === skillName)
+  if (summary === undefined) {
+    throw new ApiError(404, 'NOT_FOUND', `skill '${skillName}' is not in the current catalog; refresh the panel and retry`)
+  }
+  const layout = describeLayout(summary.path)
+  if (layout === undefined) {
+    throw new ApiError(422, 'NO_FILES', 'this skill has no filesystem instruction file, so it cannot be archived')
+  }
+  if (!isArchivable(summary, layout)) {
+    throw new ApiError(
+      409,
+      'NOT_ARCHIVABLE',
+      'this skill comes from an installed package or a bundled root; disabling its plugin is the supported way to remove it',
+    )
+  }
+  const info = await statSafe(layout.file)
+  if (info === undefined) {
+    throw new ApiError(404, 'NO_FILES', 'the skill instruction file is missing on disk')
+  }
+
+  // A junctioned skill is reached through a link under a scanned root, but the
+  // registry reports the resolved directory. The real directory is what gets
+  // archived; any links that pointed at it are recorded so a later permanent
+  // delete can prune them once they dangle.
+  const entryPath = layout.kind === 'bundle' ? layout.directory : layout.file
+  const linkedFrom = (await findLinkEntries(entryPath, basename(entryPath), state)).map(link => link.linkPath)
+
+  const archiveRoot = join(layout.root, ARCHIVE_DIR)
+  const movedName = basename(entryPath)
+  let target = join(archiveRoot, movedName)
+  for (let attempt = 0; attempt < 50 && await exists(target); attempt += 1) {
+    target = join(archiveRoot, uniqueArchiveName(movedName, attempt + 1))
+  }
+  if (await exists(target)) {
+    throw new ApiError(409, 'ARCHIVE_NAME_TAKEN', 'no free name inside the archive folder')
+  }
+
+  try {
+    await mkdir(archiveRoot, { recursive: true })
+    await renameWithRetry(entryPath, target)
+  } catch (error) {
+    throw new ApiError(
+      409,
+      'MOVE_FAILED',
+      `could not move the skill into ${clip(archiveRoot, 200)}: ${clip(error, 200)}`,
+    )
+  }
+
+  const size = layout.kind === 'bundle'
+    ? await directorySize(target)
+    : (await statSafe(target))?.size ?? info.size
+
+  state.archive = state.archive.filter(record => pathKey(record.archivePath) !== pathKey(target))
+  state.archive.push({
+    id: randomUUID(),
+    name: skillName,
+    description: typeof summary.description === 'string' ? summary.description : '',
+    whenToUse: typeof summary.whenToUse === 'string' ? summary.whenToUse : '',
+    source: summarizeSource(summary),
+    provider: typeof summary.provider === 'string' ? summary.provider : 'filesystem',
+    kind: layout.kind,
+    root: layout.root,
+    path: layout.file,
+    archivePath: target,
+    restoreTo: layout.kind === 'bundle' ? layout.directory : layout.file,
+    linkedFrom,
+    archivedAt: Date.now(),
+    mtimeMs: Math.round(info.mtimeMs),
+    size,
+  })
+  rememberRoot(state, layout.root, summary.source)
+  const saved = await saveState(state)
+  return {
+    name: skillName,
+    archivePath: target,
+    restoredTo: null,
+    stateFile: saved,
+    note: 'the skill is no longer discovered; the session catalog refreshes on the next model step',
+  }
+}
+
+function findArchiveRecord(state, body) {
+  const archivePath = typeof body.archivePath === 'string' ? body.archivePath : ''
+  if (archivePath === '' || !isAbsolute(archivePath)) {
+    throw new ApiError(422, 'INVALID_PATH', 'archivePath must be an absolute path')
+  }
+  const record = state.archive.find(entry => pathKey(entry.archivePath) === pathKey(archivePath))
+  if (record === undefined) {
+    throw new ApiError(404, 'NOT_FOUND', 'this archived entry is not in the manifest; refresh the panel and retry')
+  }
+  if (!isSameOrInside(join(record.root, ARCHIVE_DIR), record.archivePath)) {
+    throw new ApiError(409, 'UNSAFE_PATH', 'the archive path is outside the archive folder; refusing to touch it')
+  }
+  return record
+}
+
+async function actionRestore(state, body) {
+  const record = findArchiveRecord(state, body)
+  const archivedInfo = await lstatSafe(record.archivePath)
+  if (archivedInfo === undefined) {
+    throw new ApiError(404, 'MISSING', 'the archived copy is missing on disk; use delete to drop the record')
+  }
+  const restoreTo = record.restoreTo
+  if (restoreTo === '' || !isSameOrInside(record.root, restoreTo)) {
+    throw new ApiError(409, 'UNSAFE_PATH', 'the restore target is outside the skill root; refusing to write it')
+  }
+  if (await exists(restoreTo)) {
+    throw new ApiError(409, 'TARGET_EXISTS', `'${clip(restoreTo, 240)}' already exists; remove or rename it first`)
+  }
+  try {
+    await mkdir(dirname(restoreTo), { recursive: true })
+    await renameWithRetry(record.archivePath, restoreTo)
+  } catch (error) {
+    throw new ApiError(409, 'RESTORE_FAILED', `could not restore the skill: ${clip(error, 200)}`)
+  }
+  state.archive = state.archive.filter(entry => entry.id !== record.id)
+  const saved = await saveState(state)
+  return { name: record.name, restoredTo: restoreTo, stateFile: saved }
+}
+
+async function actionDelete(state, body) {
+  const record = findArchiveRecord(state, body)
+  const confirm = typeof body.confirmName === 'string' ? body.confirmName.trim() : ''
+  if (confirm !== record.name) {
+    throw new ApiError(422, 'CONFIRM_MISMATCH', `type the skill name '${record.name}' to confirm permanent deletion`)
+  }
+  const info = await lstatSafe(record.archivePath)
+  let removed = false
+  if (info !== undefined) {
+    try {
+      if (info.isSymbolicLink()) await unlink(record.archivePath)
+      else if (info.isDirectory()) await rm(record.archivePath, { recursive: true, force: false })
+      else await unlink(record.archivePath)
+      removed = true
+    } catch (error) {
+      throw new ApiError(409, 'DELETE_FAILED', `could not delete the archived copy: ${clip(error, 200)}`)
+    }
+  }
+  const prunedLinks = removed ? await pruneDanglingLinks(record.linkedFrom ?? []) : []
+  state.archive = state.archive.filter(entry => entry.id !== record.id)
+  const saved = await saveState(state)
+  return { name: record.name, removed, prunedLinks, stateFile: saved }
+}
+
+/** Total size of a bundled skill directory, bounded so a huge tree cannot stall a request. */
+async function directorySize(directory) {
+  let total = 0
+  let budget = 2000
+  const walk = async (path) => {
+    if (budget <= 0) return
+    let entries
+    try {
+      entries = await readdir(path, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (budget <= 0) return
+      budget -= 1
+      const full = join(path, entry.name)
+      if (entry.isDirectory()) await walk(full)
+      else {
+        const info = await statSafe(full)
+        if (info !== undefined) total += info.size
+      }
+    }
+  }
+  await walk(directory)
+  return total
+}
+
+async function handleAction(ctx, config, state, stats, request, serialize) {
+  try {
+    if (request.method !== 'POST') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'POST is required')
+    const body = await readBody(request)
+    const action = typeof body.action === 'string' ? body.action : ''
+    let result
+    await serialize(async () => {
+      if (action === 'skill.archive') result = await actionArchive(ctx, config, state, body)
+      else if (action === 'skill.restore') result = await actionRestore(state, body)
+      else if (action === 'skill.delete') result = await actionDelete(state, body)
+      else if (action === 'stats.refresh') result = { refreshed: true }
+      else throw new ApiError(400, 'UNKNOWN_ACTION', `unknown action '${clip(action, 80)}'`)
+    })
+    if (action === 'stats.refresh') await stats.refresh({ force: true })
+    const inventory = await buildInventory(ctx, config, state, stats.snapshot()).catch(error => ({ ok: false, error: clip(error) }))
+    if (inventory?.ok === false) {
+      return json({ ok: true, result, inventory: null, warning: 'the change landed but the refreshed inventory failed' })
+    }
+    return json({ ok: true, result, inventory })
+  } catch (error) {
+    return fail(error)
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* creation / modification history and git state                              */
+/*                                                                           */
+/* Loaded lazily from the detail dialog: walking a skill directory and asking  */
+/* git costs far more than the list itself, so the inventory never waits for   */
+/* it. Results are cached briefly (a dirty working tree changes constantly).   */
+/* ------------------------------------------------------------------------- */
+
+const GIT_CANDIDATES = [
+  'C:\\Program Files\\Git\\cmd\\git.exe',
+  'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+  '/usr/bin/git',
+  '/usr/local/bin/git',
+  '/opt/homebrew/bin/git',
+]
+
+/** Resolve the git executable once per plugin instance. */
+function createGitToolkit(config) {
+  let executablePromise = null
+  const repoCache = new Map()
+  const repoStatusCache = new Map()
+
+  const executable = () => {
+    if (executablePromise === null) {
+      executablePromise = (async () => {
+        try {
+          await execFileAsync('git', ['--version'], { timeout: config.gitTimeoutMs, windowsHide: true })
+          return 'git'
+        } catch {
+          // fall through to the well-known install locations
+        }
+        for (const candidate of GIT_CANDIDATES) {
+          if (await exists(candidate)) return candidate
+        }
+        return null
+      })()
+    }
+    return executablePromise
+  }
+
+  const run = async (cwd, args) => {
+    const git = await executable()
+    if (git === null) return { ok: false, code: 'NO_GIT', stdout: '', stderr: 'git executable not found' }
+    try {
+      const result = await execFileAsync(git, [
+        '-c', 'core.fsmonitor=false',
+        '-c', 'core.quotepath=false',
+        '-c', 'color.ui=false',
+        ...args,
+      ], {
+        cwd,
+        timeout: config.gitTimeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_PAGER: 'cat',
+        },
+      })
+      return { ok: true, code: 0, stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') }
+    } catch (error) {
+      return {
+        ok: false,
+        code: typeof error?.code === 'number' ? error.code : (typeof error?.code === 'string' ? error.code : 'GIT_FAILED'),
+        stdout: String(error?.stdout ?? ''),
+        stderr: clip(String(error?.stderr ?? error?.message ?? error), 400),
+      }
+    }
+  }
+
+  /** Nearest repository top-level for a directory, cached for a minute. */
+  const topLevel = async (directory) => {
+    const key = pathKey(directory)
+    const cached = repoCache.get(key)
+    if (cached !== undefined && Date.now() - cached.at < 60000) return cached.top
+    const result = await run(directory, ['rev-parse', '--show-toplevel'])
+    const top = result.ok && result.stdout.trim() !== '' ? result.stdout.trim().split(/\r?\n/)[0] : null
+    repoCache.set(key, { top, at: Date.now() })
+    return top
+  }
+
+  /** Working-tree summary for a whole repository, cached. */
+  const repoStatus = async (top) => {
+    const key = pathKey(top)
+    const cached = repoStatusCache.get(key)
+    if (cached !== undefined && Date.now() - cached.at < 15000) return cached.value
+    const result = await run(top, ['status', '--porcelain=v1', '-z'])
+    const value = summarizeChanges(result.ok ? result.stdout : '')
+    repoStatusCache.set(key, { value, at: Date.now() })
+    return value
+  }
+
+  return { run, topLevel, repoStatus }
+}
+
+/** Parse `git status --porcelain=v1 -z` into change counts and a short list. */
+function summarizeChanges(stdout) {
+  const entries = []
+  const parts = String(stdout).split('\u0000')
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
+    if (typeof part !== 'string' || part.length < 4) continue
+    const x = part[0]
+    const y = part[1]
+    if (!/^[ MADRCU?!]$/.test(x) || !/^[ MADRCU?!]$/.test(y)) continue
+    const path = part.slice(3)
+    if (path === '') continue
+    entries.push({ x, y, path, untracked: x === '?' && y === '?' })
+    if (x === 'R' || x === 'C') index += 1
+  }
+  const untracked = entries.filter(entry => entry.untracked).length
+  const staged = entries.filter(entry => !entry.untracked && entry.x !== ' ' && entry.x !== '?').length
+  const unstaged = entries.filter(entry => !entry.untracked && entry.y !== ' ').length
+  return {
+    total: entries.length,
+    staged,
+    unstaged,
+    untracked,
+    files: entries.slice(0, 8).map(entry => ({
+      status: `${entry.x}${entry.y}`,
+      path: entry.path,
+    })),
+  }
+}
+
+/** Parse `git log --format=%H%x1f%cI%x1f%an%x1f%s` output. */
+function parseCommits(stdout) {
+  const commits = []
+  for (const line of String(stdout).split(/\r?\n/)) {
+    if (line === '') continue
+    const [hash, time, author, subject] = line.split('\u001f')
+    if (typeof hash !== 'string' || hash.length < 7) continue
+    commits.push({
+      hash,
+      short: hash.slice(0, 7),
+      time: Date.parse(time) || 0,
+      author: typeof author === 'string' ? author : '',
+      subject: typeof subject === 'string' ? subject : '',
+    })
+  }
+  return commits
+}
+
+function repoRelative(root, target) {
+  const value = relative(root, target).split(sep).join('/')
+  if (value === '' || value.startsWith('..')) return null
+  return value
+}
+
+/**
+ * Creation/modification facts for one skill on disk: its own timestamps, the
+ * directory's birth time, and the most recently changed files inside it.
+ */
+async function fsHistory(layout) {
+  const directory = layout.kind === 'bundle' ? layout.directory : dirname(layout.file)
+  const fileInfo = await statSafe(layout.file)
+  const directoryInfo = layout.kind === 'bundle' ? await statSafe(layout.directory) : undefined
+  const files = []
+  let totalSize = 0
+  let budget = 600
+
+  if (layout.kind === 'bundle') {
+    const walk = async (dir, depth) => {
+      if (depth > 4 || budget <= 0) return
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (budget <= 0) return
+        if (entry.name === '.git' || entry.name === 'node_modules') continue
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          await walk(full, depth + 1)
+          continue
+        }
+        if (!entry.isFile()) continue
+        const info = await statSafe(full)
+        if (info === undefined) continue
+        budget -= 1
+        totalSize += info.size
+        files.push({
+          path: repoRelative(layout.root, full) ?? entry.name,
+          name: entry.name,
+          size: info.size,
+          mtimeMs: Math.round(info.mtimeMs),
+          birthtimeMs: Math.round(info.birthtimeMs ?? 0),
+        })
+      }
+    }
+    await walk(layout.directory, 0)
+  } else if (fileInfo !== undefined) {
+    totalSize = fileInfo.size
+    files.push({
+      path: basename(layout.file),
+      name: basename(layout.file),
+      size: fileInfo.size,
+      mtimeMs: Math.round(fileInfo.mtimeMs),
+      birthtimeMs: Math.round(fileInfo.birthtimeMs ?? 0),
+    })
+  }
+
+  files.sort((left, right) => right.mtimeMs - left.mtimeMs)
+  const newest = files[0]
+  return {
+    kind: layout.kind,
+    directory,
+    file: layout.file,
+    createdAt: Math.round(directoryInfo?.birthtimeMs ?? fileInfo?.birthtimeMs ?? 0),
+    modifiedAt: Math.round(Math.max(fileInfo?.mtimeMs ?? 0, newest?.mtimeMs ?? 0)),
+    fileCount: files.length,
+    totalSize,
+    truncated: budget <= 0,
+    files: files.slice(0, 8),
+  }
+}
+
+/**
+ * Git facts for one skill: repository, branch, working-tree state scoped to the
+ * skill, and the commits that touched it.
+ * @param {{ probeDir: string, targetPath: string }} request
+ */
+async function gitHistoryFor(toolkit, request) {
+  const top = await toolkit.topLevel(request.probeDir)
+  if (top === null) return { repo: null, reason: 'not-a-repo' }
+  const rel = repoRelative(top, request.targetPath)
+  if (rel === null) return { repo: null, reason: 'outside-repo' }
+
+  const head = await toolkit.run(top, ['log', '-n', '1', '--format=%H%x1f%cI%x1f%an%x1f%s'])
+  const headCommits = head.ok ? parseCommits(head.stdout) : []
+
+  const branchResult = await toolkit.run(top, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  let branch = branchResult.ok ? branchResult.stdout.trim() : ''
+  const detached = branch === '' || branch === 'HEAD'
+  if (detached) {
+    const short = await toolkit.run(top, ['rev-parse', '--short', 'HEAD'])
+    branch = short.ok ? short.stdout.trim() : ''
+  }
+
+  const statusArgs = ['status', '--porcelain=v1', '-z']
+  if (rel !== '') statusArgs.push('--', rel)
+  const scoped = await toolkit.run(top, statusArgs)
+  const changes = summarizeChanges(scoped.ok ? scoped.stdout : '')
+  const repository = await toolkit.repoStatus(top)
+
+  const logArgs = ['log', '-n', '6', '--format=%H%x1f%cI%x1f%an%x1f%s']
+  if (rel !== '') logArgs.push('--', rel)
+  const log = await toolkit.run(top, logArgs)
+  const commits = log.ok ? parseCommits(log.stdout) : []
+  const warnings = []
+  if (!scoped.ok) warnings.push(`status: ${clip(scoped.stderr, 180)}`)
+  if (!log.ok) warnings.push(`log: ${clip(log.stderr, 180)}`)
+
+  return {
+    repo: top,
+    relPath: rel,
+    branch,
+    detached,
+    dirty: changes,
+    repository,
+    commits,
+    head: headCommits[0] ?? null,
+    warnings,
+  }
+}
+
+function historyCacheKey(name, layout, archived) {
+  return `${name}\u001f${archived === true ? 'archived' : 'active'}\u001f${layout.file}`
+}
+
+/**
+ * Resolve a skill by name (live catalog first, then the archive manifest) and
+ * return its filesystem timeline plus git state.
+ */
+async function buildSkillHistory(ctx, config, state, toolkit, cache, name, force) {
+  const skillName = requireName(name)
+  const catalog = await collectCatalog(ctx, config)
+  const summary = catalog.skills.find(entry => entry.name === skillName)
+  let layout
+  let archived = false
+  let archiveRecord
+
+  if (summary !== undefined) {
+    layout = describeLayout(summary.path)
+    if (layout === undefined) {
+      return { ok: true, name: skillName, kind: 'virtual', fs: null, git: null, gitReason: 'no-files', generatedAt: Date.now() }
+    }
+  } else {
+    archiveRecord = state.archive.find(entry => entry.name === skillName)
+    if (archiveRecord === undefined) throw new ApiError(404, 'NOT_FOUND', `skill '${skillName}' is not in the catalog or the archive`)
+    archived = true
+    const archivedInfo = await lstatSafe(archiveRecord.archivePath)
+    if (archivedInfo === undefined) {
+      return {
+        ok: true,
+        name: skillName,
+        archived,
+        kind: archiveRecord.kind,
+        fs: null,
+        git: null,
+        gitReason: 'archived-files-missing',
+        generatedAt: Date.now(),
+      }
+    }
+    layout = {
+      kind: archiveRecord.kind,
+      file: archiveRecord.kind === 'bundle' ? join(archiveRecord.archivePath, 'SKILL.md') : archiveRecord.archivePath,
+      directory: archiveRecord.kind === 'bundle' ? archiveRecord.archivePath : dirname(archiveRecord.archivePath),
+      root: archiveRecord.root,
+    }
+  }
+
+  const key = `${historyCacheKey(skillName, layout, archived)}|${layout.kind}`
+  const cached = cache.get(key)
+  if (force !== true && cached !== undefined && Date.now() - cached.at < config.historyCacheTtlMs) {
+    return cached.value
+  }
+
+  const fileSystem = await fsHistory(layout)
+  let git = null
+  let gitReason = null
+  const rootPath = summary !== undefined ? (layout.kind === 'bundle' ? layout.directory : layout.file) : (archiveRecord.root)
+  if (insideNodeModules(layout.root) || insideNodeModules(layout.file)) {
+    gitReason = 'package'
+  } else {
+    try {
+      const request = archived === true
+        // History follows the pre-archive path so deletions and commits still
+        // resolve; the probe directory is the skill root, which exists.
+        ? { probeDir: archiveRecord.root, targetPath: archiveRecord.path !== '' ? archiveRecord.path : join(archiveRecord.root, archiveRecord.name) }
+        : { probeDir: layout.kind === 'bundle' ? layout.directory : dirname(layout.file), targetPath: rootPath }
+      git = await gitHistoryFor(toolkit, request)
+      if (git.repo === null) {
+        gitReason = git.reason ?? 'not-a-repo'
+        git = null
+      }
+    } catch (error) {
+      git = null
+      gitReason = `git-error: ${clip(error, 200)}`
+    }
+  }
+
+  const value = {
+    ok: true,
+    name: skillName,
+    archived,
+    kind: layout.kind,
+    root: layout.root,
+    path: summary !== undefined ? layout.file : archiveRecord.path,
+    gitReason,
+    fs: fileSystem,
+    git,
+    generatedAt: Date.now(),
+  }
+  cache.set(key, { at: Date.now(), value })
+  if (cache.size > 120) {
+    for (const [oldKey] of cache) {
+      if (cache.size <= 80) break
+      cache.delete(oldKey)
+    }
+  }
+  return value
+}
+
+/* ------------------------------------------------------------------------- */
+/* plugin entry                                                              */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Register the two authenticated routes and the statistics engine.
+ * @param ctx - host plugin context.
+ * @param rawConfig - loader row config.
+ */
+export function apply(ctx, rawConfig) {
+  const config = normalizeConfig(rawConfig)
+  const fetchRegistry = ctx.connection?.fetch
+  if (fetchRegistry === null || typeof fetchRegistry !== 'object' || typeof fetchRegistry.register !== 'function') {
+    try {
+      ctx.logger('skill-manager').warn('connection.fetch is unavailable; the skill manager routes are not mounted')
+    } catch {
+      // Logging is best effort.
+    }
+    return
+  }
+
+  let state = emptyState()
+  let loaded = false
+  let loadError = null
+  let actionQueue = Promise.resolve()
+
+  const serialize = (job) => {
+    const next = actionQueue.then(job, job)
+    actionQueue = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  const persist = () => saveState(state)
+
+  const ensureState = async () => {
+    if (loaded) return state
+    const result = await loadState()
+    state = result.state
+    loadError = result.error
+    loaded = true
+    if (result.created) {
+      try {
+        await saveState(state)
+      } catch (error) {
+        loadError = `state file could not be created: ${clip(error)}`
+      }
+    }
+    return state
+  }
+
+  const stats = createStatsEngine(config, ensureState, () => state, persist)
+  const toolkit = createGitToolkit(config)
+  const historyCache = new Map()
+  const cache = { at: 0, value: null }
+
+  const inventoryFor = async (options) => {
+    await ensureState()
+    const force = options?.force === true
+    if (!force && cache.value !== null && Date.now() - cache.at < config.catalogCacheTtlMs) {
+      return cache.value
+    }
+    const value = await buildInventory(ctx, config, state, stats.snapshot(), options)
+    if (loadError !== null) value.stateError = loadError
+    cache.at = Date.now()
+    cache.value = value
+    return value
+  }
+
+  ctx.effect(() => {
+    const inventoryDispose = fetchRegistry.register({
+      path: INVENTORY_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          let statsForce = false
+          try {
+            const url = new URL(request.url, 'http://localhost')
+            statsForce = url.searchParams.get('stats') === '1'
+          } catch {
+            statsForce = false
+          }
+          await ensureState()
+          void stats.refresh({ force: statsForce })
+          return json(await inventoryFor({ force: statsForce }))
+        } catch (error) {
+          return fail(error)
+        }
+      },
+    })
+    const actionDispose = fetchRegistry.register({
+      path: ACTION_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          await ensureState()
+          const response = await handleAction(ctx, config, state, stats, request, serialize)
+          cache.at = 0
+          return response
+        } catch (error) {
+          return fail(error)
+        }
+      },
+    })
+    const historyDispose = fetchRegistry.register({
+      path: HISTORY_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url, 'http://localhost')
+          const skillName = url.searchParams.get('name') ?? ''
+          const force = url.searchParams.get('force') === '1'
+          await ensureState()
+          return json(await buildSkillHistory(ctx, config, state, toolkit, historyCache, skillName, force))
+        } catch (error) {
+          return fail(error)
+        }
+      },
+    })
+    return async () => {
+      await inventoryDispose()
+      await actionDispose()
+      await historyDispose()
+    }
+  }, 'skill-manager: routes')
+
+  ctx.effect(() => {
+    const cancel = stats.warm()
+    return () => cancel()
+  }, 'skill-manager: statistics')
+}
+
+/**
+ * Pure helpers and the file-moving actions, exported for this package's own
+ * tests. The loader ignores extra exports; nothing in the running harness reads
+ * this binding.
+ */
+export const __test = {
+  CATEGORY_KEYS,
+  FILESYSTEM_SOURCES,
+  categoryOf,
+  describeLayout,
+  isArchivable,
+  parseFrontmatter,
+  uniqueArchiveName,
+  normalizeState,
+  normalizeConfig,
+  normalizeStats,
+  defaultRoots,
+  findLinkEntries,
+  pruneDanglingLinks,
+  listArchived,
+  actionArchive,
+  actionRestore,
+  actionDelete,
+  saveState,
+  loadState,
+  stateFile,
+  listSessionLogs,
+  decodeFrameAt,
+  scanSessionLog,
+  aggregateStats,
+  emptyStatsCache,
+  GIT_CANDIDATES,
+  createGitToolkit,
+  summarizeChanges,
+  parseCommits,
+  fsHistory,
+  gitHistoryFor,
+  buildSkillHistory,
+  sourceKindOf,
+  packageNameFromPath,
+  rootHint,
+  describeSourceInfo,
+  sourceInfoForArchive,
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Skill manager",
+    "description": "Browse every skill on this machine with its description, source and timestamps, grouped by function; archive a skill so the harness stops loading it while its files stay in place, then restore or permanently delete it from the Archived view, and see how often each skill has been loaded."
+  }
+}

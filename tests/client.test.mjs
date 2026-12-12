@@ -1,0 +1,676 @@
+/**
+ * Client-half render smoke tests for dsh-skill-manager.
+ *
+ * Run: node --test tests/client.test.mjs
+ *
+ * Loads the real client bundle through a stub module loader (the same entry
+ * point the DSH Web client uses) and renders its components with React's
+ * server renderer, so a broken hook or element tree fails here instead of in
+ * the browser. React is borrowed from the native-memory-ui test runtime.
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { join, dirname } from 'node:path'
+
+const here = dirname(fileURLToPath(import.meta.url))
+
+function loadRuntime() {
+  const candidates = [
+    join(here, '..', '..', 'dsh-native-memory-ui', 'tests', 'runtime', 'index.js'),
+    join(here, 'runtime', 'index.js'),
+  ]
+  for (const anchor of candidates) {
+    try {
+      const runtimeRequire = createRequire(anchor)
+      return {
+        React: runtimeRequire('react'),
+        renderToStaticMarkup: runtimeRequire('react-dom/server').renderToStaticMarkup,
+        require: runtimeRequire,
+      }
+    } catch {
+      // Try the next anchor.
+    }
+  }
+  return undefined
+}
+
+const runtime = loadRuntime()
+const skip = runtime === undefined ? 'a local React test runtime is unavailable' : false
+
+let captured
+globalThis.window = {
+  __ModuleLoader__: {
+    load(module) {
+      captured = module
+    },
+  },
+}
+// The bundle reads document.documentElement.lang to pick its dictionary.
+globalThis.document = {
+  documentElement: { lang: 'zh-CN' },
+  visibilityState: 'visible',
+  addEventListener() {},
+  removeEventListener() {},
+}
+
+const source = await readFile(join(here, '..', 'client.js'), 'utf8')
+// eslint-disable-next-line no-new-func
+new Function('window', 'document', source)(globalThis.window, globalThis.document)
+assert.equal(captured?.id, '@local/dsh-skill-manager')
+
+const client = captured.factory(runtime.require)
+const {
+  SkillManagerPage,
+  SkillDetailDialog,
+  ConfirmDeleteDialog,
+  SkillRow,
+  CategoryGroup,
+  StatsPanel,
+  HistoryView,
+  SkillHistorySection,
+  store,
+  CSS,
+  dictionaries,
+} = client.__test
+
+/** A translator that resolves through the real Chinese dictionary. */
+function translator(pack = dictionaries.zh) {
+  return (key, params) => {
+    const text = pack[key] ?? key
+    if (params === undefined || params === null) return text
+    return String(text).replace(/\{(\w+)\}/g, (match, name) => (
+      params[name] === undefined || params[name] === null ? match : String(params[name])
+    ))
+  }
+}
+const t = translator()
+
+function usage(overrides) {
+  return {
+    total: 3,
+    attempts: 4,
+    model: 3,
+    user: 1,
+    failed: 1,
+    sessions: 2,
+    firstAt: Date.now() - 259200000,
+    lastAt: Date.now() - 600000,
+    days: {},
+    workspaces: [{ cwd: 'D:\\proj', count: 3 }],
+    recent: [
+      { name: 'abaqus-compute', time: Date.now() - 600000, source: 'model', failed: false, sessionId: 's1', title: '仿真会话', cwd: 'D:\\proj' },
+      { name: 'abaqus-compute', time: Date.now() - 7200000, source: 'user', failed: true, sessionId: 's2', title: '旧会话', cwd: 'D:\\proj' },
+    ],
+    ...overrides,
+  }
+}
+
+function inventory(overrides) {
+  const now = Date.now()
+  return {
+    ok: true,
+    generatedAt: now,
+    stateFile: 'C:/Users/alice/AppData/Local/dsh-skill-manager/state.json',
+    catalog: { complete: true, scope: 'agents', scopes: ['D:\\work\\project'], warnings: [] },
+    skills: [
+      {
+        name: 'abaqus-compute',
+        description: '调用本机 Abaqus 做有限元分析',
+        whenToUse: '需要有限元仿真时',
+        source: 'user-dsh',
+        provider: 'filesystem',
+        path: 'C:\\dsh\\data\\skills\\abaqus-compute\\SKILL.md',
+        kind: 'bundle',
+        root: 'C:\\dsh\\data\\skills',
+        directory: 'C:\\dsh\\data\\skills\\abaqus-compute',
+        archiveRoot: 'C:\\dsh\\data\\skills\\_archived',
+        archivable: true,
+        invocation: { model: true, user: true },
+        category: 'compute',
+        declaredCategory: '',
+        mtimeMs: now - 3600000,
+        birthtimeMs: now - 86400000,
+        size: 4096,
+        sourceInfo: {
+          kind: 'user',
+          root: 'C:\\dsh\\data\\skills',
+          hint: 'data/skills',
+          packageName: '',
+          linkedFrom: [],
+        },
+        usage: usage(),
+      },
+      {
+        name: 'dsh-doc',
+        description: 'DeepSeek Harness documentation',
+        whenToUse: '',
+        source: 'custom',
+        provider: 'filesystem',
+        path: 'C:\\dsh\\npm-cache\\_npx\\x\\node_modules\\@deepseek-ai\\dsh-agent-preset\\skills\\dsh-doc\\SKILL.md',
+        kind: 'bundle',
+        root: 'C:\\dsh\\npm-cache\\_npx\\x\\node_modules\\@deepseek-ai\\dsh-agent-preset\\skills',
+        directory: 'C:\\dsh\\npm-cache\\_npx\\x\\node_modules\\@deepseek-ai\\dsh-agent-preset\\skills\\dsh-doc',
+        archiveRoot: '',
+        archivable: false,
+        invocation: { model: true, user: true },
+        category: 'system',
+        declaredCategory: '',
+        mtimeMs: now - 86400000,
+        birthtimeMs: now - 86400000,
+        size: 2048,
+        sourceInfo: {
+          kind: 'package',
+          root: 'C:\\dsh\\npm-cache\\_npx\\x\\node_modules\\@deepseek-ai\\dsh-agent-preset\\skills',
+          hint: 'dsh-agent-preset',
+          packageName: '@deepseek-ai/dsh-agent-preset',
+          linkedFrom: [],
+        },
+        usage: usage({ total: 0, attempts: 0, model: 0, user: 0, failed: 0, sessions: 0, lastAt: 0, firstAt: 0, recent: [], workspaces: [] }),
+      },
+      {
+        name: 'file-organization',
+        description: '整理电脑文件',
+        whenToUse: '',
+        source: 'user-dsh',
+        provider: 'filesystem',
+        path: 'C:\\dsh\\data\\skills\\file-organization\\SKILL.md',
+        kind: 'bundle',
+        root: 'C:\\dsh\\data\\skills',
+        directory: 'C:\\dsh\\data\\skills\\file-organization',
+        archiveRoot: 'C:\\dsh\\data\\skills\\_archived',
+        archivable: true,
+        invocation: { model: false, user: true },
+        category: 'files',
+        declaredCategory: '',
+        mtimeMs: now - 7200000,
+        birthtimeMs: 0,
+        size: 1024,
+        sourceInfo: {
+          kind: 'user',
+          root: 'C:\\dsh\\data\\skills',
+          hint: 'data/skills',
+          packageName: '',
+          linkedFrom: [],
+        },
+        usage: usage({ total: 0, attempts: 0, model: 0, user: 0, failed: 0, sessions: 0, lastAt: 0, firstAt: 0, recent: [], workspaces: [] }),
+      },
+    ],
+    archived: [
+      {
+        id: 'arch-1',
+        name: 'old-skill',
+        description: '一个已归档的旧技能',
+        whenToUse: '',
+        source: 'user-dsh',
+        provider: 'filesystem',
+        kind: 'bundle',
+        root: 'C:\\dsh\\data\\skills',
+        path: 'C:\\dsh\\data\\skills\\old-skill\\SKILL.md',
+        archivePath: 'C:\\dsh\\data\\skills\\_archived\\old-skill',
+        restoreTo: 'C:\\dsh\\data\\skills\\old-skill',
+        linkedFrom: [],
+        archivedAt: now - 172800000,
+        mtimeMs: now - 172800000,
+        size: 512,
+        category: 'other',
+        sourceInfo: {
+          kind: 'user',
+          root: 'C:\\dsh\\data\\skills',
+          hint: 'data/skills',
+          packageName: '',
+          linkedFrom: [],
+        },
+        usage: usage({ total: 7, attempts: 7, model: 7, user: 0, failed: 0, sessions: 3 }),
+      },
+    ],
+    roots: [{ path: 'C:\\dsh\\data\\skills', source: 'user-dsh' }],
+    stats: {
+      status: 'ready',
+      progress: null,
+      scan: {
+        root: 'C:\\dsh\\data\\sessions',
+        files: 140,
+        scannedAt: now - 60000,
+        elapsedMs: 5700,
+        error: null,
+        warnings: [],
+      },
+      totals: {
+        loads: 165,
+        attempts: 169,
+        model: 163,
+        user: 6,
+        failed: 4,
+        skillsUsed: 15,
+        skillsTried: 39,
+        sessionsWithLoads: 78,
+        sessionsTotal: 140,
+        firstAt: now - 2592000000,
+        lastAt: now - 600000,
+        bytes: 544042454,
+      },
+      byDay: { '2026-12-05': 2 },
+      top: [
+        { name: 'dsh-extensions', total: 24, attempts: 24, model: 21, user: 3, failed: 0, lastAt: now - 3600000 },
+        { name: 'abaqus-compute', total: 3, attempts: 4, model: 3, user: 1, failed: 1, lastAt: now - 600000 },
+      ],
+      recent: [
+        { name: 'abaqus-compute', time: now - 600000, source: 'model', failed: false, sessionId: 's1', title: '仿真会话', cwd: 'D:\\proj' },
+        { name: 'dsh-extensions', time: now - 3600000, source: 'user', failed: false, sessionId: 's2', title: '插件会话', cwd: 'D:\\proj' },
+      ],
+      failures: [
+        { name: 'computation-verification', time: now - 120000, source: 'model', failed: true, sessionId: 's3', title: 'DSH 本机技能重叠与保留价值排查', cwd: 'D:\\proj' },
+      ],
+      workspaces: [{ cwd: 'D:\\proj', count: 3 }],
+    },
+  }
+}
+
+function render(element) {
+  return runtime.renderToStaticMarkup(element)
+}
+
+test('the client bundle registers a module factory', () => {
+  assert.equal(captured.id, '@local/dsh-skill-manager')
+  assert.equal(typeof client.apply, 'function')
+  assert.deepEqual(client.inject, ['slots', 'locale', 'layout'])
+})
+
+test('skill names are rendered at the enlarged size and no subtitle is present', { skip }, () => {
+  assert.match(CSS, /\.skm-name\{font-size:16px/)
+  // Category headers are a quiet section label, not a second skill title.
+  assert.match(CSS, /\.skm-group-name\{font-size:13px;font-weight:600;color:var\(--dsw-alias-label-secondary/)
+  // Ranking gives the recent-loads column the wider share (4:6) and keeps a
+  // generous gap between the columns; counts sit next to the skill names.
+  assert.match(CSS, /\.skm-stats-columns\{display:grid;grid-template-columns:minmax\(0,4fr\) minmax\(0,6fr\);gap:18px 44px/)
+  // Counts form one aligned column, shifted 40px left of the column edge.
+  assert.match(CSS, /\.skm-rank-main\{flex:1/)
+  assert.match(CSS, /\.skm-rank-count\{[^}]*margin-right:40px/)
+  // Ranking rows drop the model/user split and last-load time entirely.
+  assert.doesNotMatch(CSS, /\.skm-rank-meta\{/)
+  assert.doesNotMatch(CSS, /\.skm-rank-time\{/)
+  // Session titles are secondary on the stats list but emphasized in the dialog.
+  assert.match(CSS, /\.skm-recent-session\{[^}]*color:var\(--dsw-alias-label-secondary/)
+  assert.match(CSS, /\.skm-modal \.skm-recent-session\{[^}]*color:var\(--dsw-alias-label-primary/)
+  store.applyInventory(inventory())
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, /技能管理/)
+  assert.doesNotMatch(markup, /本机技能清单/)
+  assert.doesNotMatch(markup, /归档与加载统计/)
+})
+
+test('the page renders groups, rows and filters without summary or row meta', { skip }, () => {
+  store.applyInventory(inventory())
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, /全部技能/)
+  assert.match(markup, /已归档/)
+  assert.match(markup, /统计/)
+  assert.match(markup, /计算与仿真/)
+  assert.match(markup, /abaqus-compute/)
+  assert.match(markup, /文件与整理/)
+  assert.match(markup, /只读/)
+  assert.match(markup, /仅用户可调用/)
+  // Source chips carry the real root/package, not just a coarse class.
+  assert.match(markup, /用户技能 · data\/skills/)
+  assert.match(markup, /预设软件包 · dsh-agent-preset/)
+  assert.match(markup, /data-skm-row/)
+  assert.doesNotMatch(markup, /old-skill/)
+  // The highlighted list-page bits are gone: no summary line, no group hint,
+  // no per-row load badge, no row meta (mtime + path).
+  assert.doesNotMatch(markup, /43 个技能 · 成功加载/)
+  assert.doesNotMatch(markup, /可归档/)
+  assert.doesNotMatch(markup, /加载 3 次/)
+  assert.doesNotMatch(markup, /未加载过/)
+  assert.doesNotMatch(markup, /skm-row-meta/)
+  assert.doesNotMatch(markup, /skm-row-path/)
+  assert.doesNotMatch(markup, /skm-usage"/)
+})
+
+test('the archived tab lists archived skills with restore and delete', { skip }, () => {
+  store.applyInventory(inventory())
+  const markup = render(runtime.React.createElement(SkillManagerPage, { skmInitialView: 'archived' }))
+  assert.match(markup, /old-skill/)
+  assert.match(markup, /一个已归档的旧技能/)
+  assert.match(markup, /恢复/)
+  assert.match(markup, /彻底删除/)
+  assert.doesNotMatch(markup, /abaqus-compute/)
+})
+
+test('the statistics tab renders totals, ranking and recent loads without the trend block', { skip }, () => {
+  store.applyInventory(inventory())
+  const markup = render(runtime.React.createElement(SkillManagerPage, { skmInitialView: 'stats' }))
+  assert.match(markup, /成功加载/)
+  assert.match(markup, /165/)
+  assert.match(markup, /169/)
+  assert.match(markup, /78\/140/)
+  assert.match(markup, /dsh-extensions/)
+  assert.match(markup, /加载排行/)
+  assert.match(markup, /最近加载/)
+  assert.match(markup, /仿真会话/)
+  assert.doesNotMatch(markup, /data-skm-row/)
+  // The source/parse meta line and the 14-day chart are both gone.
+  assert.doesNotMatch(markup, /近 14 天/)
+  assert.doesNotMatch(markup, /140 个会话日志/)
+  assert.doesNotMatch(markup, /skm-stats-meta/)
+  assert.doesNotMatch(markup, /skm-trend/)
+  // Ranking and recent loads share one two-column row; ranking has no badges.
+  assert.match(markup, /skm-stats-columns/)
+  assert.match(markup, /skm-rank-row/)
+  assert.doesNotMatch(markup, /skm-badge-warn/)
+  // Ranking rows show only rank, name and count now.
+  assert.doesNotMatch(markup, /模型 21 · 用户 3/)
+  // Failures get their own list at the bottom of the panel.
+  assert.match(markup, /失败记录（共 4 次）/)
+  assert.match(markup, /DSH 本机技能重叠与保留价值排查/)
+  assert.match(markup, /skm-fail-row/)
+  // The list keeps recent failures; older ones are reported as a remainder.
+  assert.match(markup, /另有 3 次较早的失败未保留会话详情/)
+})
+
+test('the statistics tab shows a progress bar while building', { skip }, () => {
+  const data = inventory()
+  data.stats = { ...data.stats, status: 'building', progress: { done: 12, total: 140, startedAt: Date.now() } }
+  store.applyInventory(data)
+  const markup = render(runtime.React.createElement(StatsPanel, {
+    stats: data.stats,
+    t,
+    onRefresh: () => {},
+    refreshing: false,
+  }))
+  assert.match(markup, /已处理 12\/140/)
+  assert.match(markup, /skm-progress/)
+})
+
+test('an empty inventory shows the empty state', { skip }, () => {
+  const data = inventory()
+  data.skills = []
+  data.archived = []
+  data.stats = { ...data.stats, totals: { ...data.stats.totals, sessionsTotal: 0, loads: 0, attempts: 0 } }
+  store.applyInventory(data)
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, /没有发现技能/)
+})
+
+test('a null inventory renders the loading state', { skip }, () => {
+  store.applyInventory(null)
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, /正在读取技能目录/)
+})
+
+test('detail dialog shows usage breakdown and metadata', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.skills[0],
+    archived: false,
+    t,
+    busy: false,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  assert.match(markup, /技能详情/)
+  assert.match(markup, /使用情况/)
+  assert.match(markup, /成功加载/)
+  assert.match(markup, /尝试/)
+  assert.match(markup, /失败/)
+  assert.match(markup, /仿真会话/)
+  assert.match(markup, /D:\\proj/)
+  assert.match(markup, /C:\\dsh\\data\\skills\\abaqus-compute\\SKILL\.md/)
+  assert.match(markup, /归档/)
+  // The dialog spells out the precise source root.
+  assert.match(markup, /来源根目录/)
+  assert.match(markup, /用户技能 · data\/skills/)
+  // Times belong to the history block only; the metadata grid must not repeat them.
+  assert.doesNotMatch(markup, /创建时间/)
+  assert.doesNotMatch(markup, /最近修改/)
+  // The per-skill 14-day chart is gone; the recent list covers three months.
+  assert.doesNotMatch(markup, /近 14 天/)
+  assert.doesNotMatch(markup, /skm-trend/)
+  assert.match(markup, /最近记录（近 3 个月）/)
+  // The caller label is deliberately dim, the session title carries the row.
+  assert.match(markup, /skm-recent-caller/)
+  assert.match(markup, /skm-recent-session/)
+})
+
+test('delete confirmation requires the exact name', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(ConfirmDeleteDialog, {
+    item: data.archived[0],
+    t,
+    busy: false,
+    error: null,
+    onClose: () => {},
+    onConfirm: () => {},
+  }))
+  assert.match(markup, /old-skill/)
+  assert.match(markup, /输入技能名 old-skill 以确认/)
+  assert.match(markup, /<button[^>]*disabled=""[^>]*>彻底删除<\/button>/)
+})
+
+test('category group renders a collapsed body when collapsed', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(CategoryGroup, {
+    category: 'compute',
+    items: [data.skills[0]],
+    collapsed: true,
+    onToggle: () => {},
+    t,
+    busy: false,
+    onView: () => {},
+    onArchive: () => {},
+  }))
+  assert.match(markup, /计算与仿真/)
+  assert.doesNotMatch(markup, /abaqus-compute/)
+  const open = render(runtime.React.createElement(CategoryGroup, {
+    category: 'compute',
+    items: [data.skills[0]],
+    collapsed: false,
+    onToggle: () => {},
+    t,
+    busy: false,
+    onView: () => {},
+    onArchive: () => {},
+  }))
+  assert.match(open, /abaqus-compute/)
+})
+
+test('a single skill row renders only name, source and actions', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillRow, {
+    skill: data.skills[0],
+    t,
+    busy: false,
+    archived: false,
+    onView: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  assert.match(markup, /skm-name/)
+  assert.match(markup, /用户技能 · data\/skills/)
+  assert.match(markup, /归档/)
+  // Load counts, mtime/path meta and failure badges are all off the row.
+  assert.doesNotMatch(markup, /加载 3 次/)
+  assert.doesNotMatch(markup, /尝试 4 次/)
+  assert.doesNotMatch(markup, /skm-row-meta/)
+  assert.doesNotMatch(markup, /skm-row-path/)
+  assert.doesNotMatch(markup, /skm-usage"/)
+  assert.doesNotMatch(markup, /skm-badge-warn/)
+})
+
+/* ------------------------------------------------------------------------- */
+/* creation / modification history + dialog button order                      */
+/* ------------------------------------------------------------------------- */
+
+function historyData(overrides) {
+  const now = Date.now()
+  return {
+    ok: true,
+    name: 'abaqus-compute',
+    archived: false,
+    kind: 'bundle',
+    root: 'C:\\dsh\\data\\skills',
+    path: 'C:\\dsh\\data\\skills\\abaqus-compute\\SKILL.md',
+    gitReason: null,
+    fs: {
+      kind: 'bundle',
+      directory: 'C:\\dsh\\data\\skills\\abaqus-compute',
+      file: 'C:\\dsh\\data\\skills\\abaqus-compute\\SKILL.md',
+      createdAt: now - 86400000 * 8,
+      modifiedAt: now - 3600000,
+      fileCount: 2,
+      totalSize: 12000,
+      truncated: false,
+      files: [
+        { path: 'abaqus-compute/SKILL.md', name: 'SKILL.md', size: 10861, mtimeMs: now - 3600000, birthtimeMs: now - 86400000 * 8 },
+        { path: 'abaqus-compute/references/a.md', name: 'a.md', size: 1200, mtimeMs: now - 7200000, birthtimeMs: now - 86400000 },
+      ],
+    },
+    git: {
+      repo: 'C:/dsh/data/skills',
+      relPath: 'abaqus-compute',
+      branch: 'main',
+      detached: false,
+      dirty: { total: 1, staged: 0, unstaged: 1, untracked: 0, files: [{ status: ' M', path: 'abaqus-compute/SKILL.md' }] },
+      repository: { total: 21, staged: 0, unstaged: 19, untracked: 2, files: [] },
+      commits: [{
+        hash: '6837f46abcdef',
+        short: '6837f46',
+        time: now - 86400000 * 7,
+        author: 'alice',
+        subject: 'feat: 新增 abaqus-compute 技能',
+      }],
+      head: { hash: '1b0f30a', short: '1b0f30a', time: now - 3600000, author: 'alice', subject: 'docs: 更新插件技能' },
+      warnings: [],
+    },
+    ...overrides,
+  }
+}
+
+test('history view renders times, git state and commits', { skip }, () => {
+  const markup = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'ready', data: historyData(), error: null },
+    t,
+  }))
+  assert.match(markup, /创建时间/)
+  assert.match(markup, /最近修改/)
+  assert.match(markup, /2 个文件/)
+  assert.match(markup, /分支 main/)
+  assert.match(markup, /技能目录未提交 1 项/)
+  assert.match(markup, /仓库未提交 21 项/)
+  assert.match(markup, /修改记录/)
+  assert.match(markup, /feat: 新增 abaqus-compute 技能/)
+  assert.match(markup, /6837f46/)
+  assert.match(markup, /最近变动/)
+  assert.match(markup, /SKILL\.md/)
+  assert.match(markup, /references\/a\.md/)
+  assert.match(markup, /skm-history-grid/)
+})
+
+test('history view explains non-repository and bundled skills', { skip }, () => {
+  const plain = historyData({ git: null, gitReason: 'not-a-repo' })
+  const plainMarkup = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'ready', data: plain, error: null },
+    t,
+  }))
+  assert.match(plainMarkup, /不在 git 仓库里/)
+  assert.doesNotMatch(plainMarkup, /分支 main/)
+
+  const bundled = historyData({ git: null, gitReason: 'package' })
+  const bundledMarkup = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'ready', data: bundled, error: null },
+    t,
+  }))
+  assert.match(bundledMarkup, /来自软件包，跳过 git 检查/)
+
+  const virtual = historyData({ fs: null, git: null, gitReason: 'no-files', kind: 'virtual' })
+  const virtualMarkup = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'ready', data: virtual, error: null },
+    t,
+  }))
+  assert.match(virtualMarkup, /内置技能（没有指令文件）/)
+})
+
+test('history view shows loading and errors', { skip }, () => {
+  const loading = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'loading', data: null, error: null },
+    t,
+  }))
+  assert.match(loading, /正在读取创建 \/ 修改记录/)
+  const failed = render(runtime.React.createElement(HistoryView, {
+    state: { status: 'error', data: null, error: 'permission denied' },
+    t,
+  }))
+  assert.match(failed, /读取失败/)
+  assert.match(failed, /permission denied/)
+})
+
+test('the detail dialog renders the history section while loading', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.skills[0],
+    archived: false,
+    t,
+    busy: false,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  assert.match(markup, /创建与修改/)
+  assert.match(markup, /正在读取创建 \/ 修改记录/)
+})
+
+test('detail dialog keeps close last, after archive', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.skills[0],
+    archived: false,
+    t,
+    busy: false,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  const archive = markup.indexOf('>归档<')
+  const close = markup.indexOf('>关闭<')
+  assert.ok(archive >= 0, 'archive button should exist')
+  assert.ok(close >= 0, 'close button should exist')
+  assert.ok(archive < close, 'close must be the rightmost action')
+})
+
+test('archived detail dialog keeps close last, after restore and delete', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.archived[0],
+    archived: true,
+    t,
+    busy: false,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  const restore = markup.indexOf('>恢复<')
+  const remove = markup.indexOf('>彻底删除<')
+  const close = markup.indexOf('>关闭<')
+  assert.ok(restore >= 0 && remove >= 0 && close >= 0)
+  assert.ok(restore < remove, 'restore before delete')
+  assert.ok(remove < close, 'close must be the rightmost action')
+})
+
+test('SkillHistorySection starts in the loading state', { skip }, () => {
+  const markup = render(runtime.React.createElement(SkillHistorySection, {
+    name: 'abaqus-compute',
+    archived: false,
+    t,
+  }))
+  assert.match(markup, /创建与修改/)
+  assert.match(markup, /正在读取创建 \/ 修改记录/)
+})
