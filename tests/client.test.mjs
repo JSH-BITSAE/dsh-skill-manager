@@ -60,7 +60,7 @@ globalThis.document = {
 const source = await readFile(join(here, '..', 'client.js'), 'utf8')
 // eslint-disable-next-line no-new-func
 new Function('window', 'document', source)(globalThis.window, globalThis.document)
-assert.equal(captured?.id, '@local/dsh-skill-manager')
+assert.equal(captured?.id, '@JSH-BITSAE/dsh-skill-manager')
 
 const client = captured.factory(runtime.require)
 const {
@@ -275,7 +275,7 @@ function render(element) {
 }
 
 test('the client bundle registers a module factory', () => {
-  assert.equal(captured.id, '@local/dsh-skill-manager')
+  assert.equal(captured.id, '@JSH-BITSAE/dsh-skill-manager')
   assert.equal(typeof client.apply, 'function')
   assert.deepEqual(client.inject, ['slots', 'locale', 'layout'])
 })

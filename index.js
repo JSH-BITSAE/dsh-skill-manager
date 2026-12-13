@@ -52,7 +52,7 @@ import { zstdDecompressSync } from 'node:zlib'
 const execFileAsync = promisify(execFile)
 
 /** Cordis plugin name; must equal the package and loader row name. */
-export const name = '@local/dsh-skill-manager'
+export const name = '@JSH-BITSAE/dsh-skill-manager'
 
 /** Host routes plus the live skill registry the inventory uses. */
 export const inject = ['connection', 'skills']

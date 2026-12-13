@@ -14,7 +14,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@local/dsh-skill-manager',
+  id: '@JSH-BITSAE/dsh-skill-manager',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
     /* identity, routes, dictionaries                                         */
     /* --------------------------------------------------------------------- */
 
-    const ID = '@local/dsh-skill-manager'
+    const ID = '@JSH-BITSAE/dsh-skill-manager'
     const NS = 'skillManager'
     const PANEL_ID = 'skill-manager'
     const ROUTE_INVENTORY = 'api/skill-manager/inventory'
