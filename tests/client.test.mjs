@@ -68,6 +68,8 @@ const {
   SkillDetailDialog,
   ConfirmDeleteDialog,
   CategoryManagerDialog,
+  SkillContentDialog,
+  renderSkillMarkdown,
   SkillRow,
   CategoryGroup,
   StatsPanel,
@@ -786,4 +788,118 @@ test('category manager dialog lists categories with counts and a create row', { 
   assert.match(markup, /data-skm-category="compute"/)
   // No category is being deleted in the initial state.
   assert.doesNotMatch(markup, /确认删除/)
+})
+
+/* ------------------------------------------------------------------------- */
+/* full-text preview and editor                                              */
+/* ------------------------------------------------------------------------- */
+
+test('dictionaries cover the full-text editor keys in both languages', () => {
+  const keys = [
+    'action.fulltext', 'action.preview', 'action.edit', 'action.saving', 'action.discard',
+    'action.reload', 'action.overwrite', 'action.retry', 'dialog.content.title', 'editor.loading',
+    'editor.empty', 'editor.noFile', 'editor.readonly', 'editor.readonlyHint', 'editor.readonlyArchived',
+    'editor.unsaved', 'editor.chars', 'editor.lines', 'editor.tooLarge', 'editor.discardBody',
+    'editor.keepEditing', 'editor.discardAndClose', 'conflict.title', 'conflict.body',
+    'conflict.reloadHint', 'notice.saved',
+  ]
+  for (const key of keys) {
+    assert.equal(typeof dictionaries.zh[key], 'string', `zh: ${key}`)
+    assert.equal(typeof dictionaries.en[key], 'string', `en: ${key}`)
+  }
+  assert.match(CSS, /\.skm-editor-textarea\{/)
+  assert.match(CSS, /\.skm-preview\{/)
+  assert.match(CSS, /\.skm-md-table\{/)
+  assert.match(CSS, /\.skm-conflict\{/)
+})
+
+test('detail dialog offers the full-text entry before archive and close', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.skills[0],
+    archived: false,
+    t,
+    busy: false,
+    categories: data.categories,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+    onAssign: () => {},
+    onFullText: () => {},
+  }))
+  const full = markup.indexOf('>全文<')
+  const archive = markup.indexOf('>归档<')
+  const close = markup.indexOf('>关闭<')
+  assert.ok(full >= 0, 'full-text button should exist')
+  assert.ok(full < archive && archive < close, 'full text, then archive, then close')
+
+  const virtualMarkup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: { ...data.skills[0], kind: 'virtual', path: '', archivable: false },
+    archived: false,
+    t,
+    busy: false,
+    categories: data.categories,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+  }))
+  assert.doesNotMatch(virtualMarkup, />全文</)
+})
+
+test('markdown preview renders headings, lists, tables, code and safe links only', () => {
+  const markdown = [
+    '# 标题',
+    '',
+    '段落 **粗体** 与 `code` 与 [链接](https://example.com) 和 [坏](javascript:alert(1))',
+    '',
+    '- 项目一',
+    '- 项目二',
+    '',
+    '1. 第一',
+    '2. 第二',
+    '',
+    '| 列A | 列B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '',
+    '> 引用',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+  ].join('\n')
+  const markup = render(runtime.React.createElement('div', null, renderSkillMarkdown(markdown)))
+  assert.match(markup, /<h2[^>]*>标题<\/h2>/)
+  assert.match(markup, /<strong>粗体<\/strong>/)
+  assert.match(markup, /<code[^>]*>code<\/code>/)
+  assert.match(markup, /<a[^>]*href="https:\/\/example\.com"[^>]*>链接<\/a>/)
+  assert.doesNotMatch(markup, /href="javascript:/)
+  assert.match(markup, /<ul[^>]*>.*项目一.*项目二.*<\/ul>/s)
+  assert.match(markup, /<ol[^>]*>.*第一.*第二.*<\/ol>/s)
+  assert.match(markup, /<table[^>]*>.*<th[^>]*>列A<\/th>/s)
+  assert.match(markup, /<blockquote[^>]*>引用<\/blockquote>/)
+  assert.match(markup, /<pre[^>]*><code>const x = 1<\/code><\/pre>/)
+})
+
+test('full-text dialog opens in loading state with preview and edit modes', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillContentDialog, {
+    item: data.skills[0],
+    t,
+    onClose: () => {},
+    onSaved: () => {},
+  }))
+  assert.match(markup, /技能全文/)
+  assert.match(markup, /abaqus-compute/)
+  assert.match(markup, /正在读取全文…/)
+  assert.match(markup, />预览</)
+  const edit = markup.match(/<button[^>]*>编辑<\/button>/)
+  assert.ok(edit !== null)
+  // While loading, the file is not known to be editable yet.
+  const before = markup.slice(0, markup.indexOf('>编辑<'))
+  const lastButton = before.lastIndexOf('<button')
+  assert.match(before.slice(lastButton), /disabled/)
+  assert.match(markup, />关闭</)
 })

@@ -11,10 +11,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, lstat, readFile, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, lstat, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 
 const scratch = await mkdtemp(join(tmpdir(), 'skm-host-'))
@@ -65,6 +65,11 @@ const {
   parseClassification,
   buildClassificationInput,
   describeAi,
+  CONTENT_ROUTE,
+  MAX_CONTENT_BYTES,
+  hashText,
+  handleContent,
+  actionSkillSave,
 } = __test
 
 /* ------------------------------------------------------------------------- */
@@ -1028,9 +1033,11 @@ test('the host routes serve catalog, statistics and refresh end to end', async (
   const inventory = routes.get('/api/skill-manager/inventory')
   const action = routes.get('/api/skill-manager/action')
   const history = routes.get('/api/skill-manager/history')
+  const content = routes.get(CONTENT_ROUTE)
   assert.equal(typeof inventory, 'function')
   assert.equal(typeof action, 'function')
   assert.equal(typeof history, 'function')
+  assert.equal(typeof content, 'function')
 
   let body
   for (let attempt = 0; attempt < 80; attempt += 1) {
@@ -1080,6 +1087,43 @@ test('the host routes serve catalog, statistics and refresh end to end', async (
   assert.equal(noLlm.ok, false)
   assert.equal(noLlm.code, 'NO_LLM')
 
+  // Full-text read and version-guarded save through the real routes.
+  const readContent = async (name) => (await content(new Request(`http://localhost${CONTENT_ROUTE}?name=${encodeURIComponent(name)}`))).json()
+  const originalContent = await readFile(join(skillDir, 'SKILL.md'), 'utf8')
+  const read = await readContent('alpha')
+  assert.equal(read.ok, true)
+  assert.equal(read.exists, true)
+  assert.equal(read.editable, true)
+  assert.equal(read.reason, '')
+  assert.equal(read.content, originalContent)
+  assert.equal(read.hash, hashText(originalContent))
+  assert.equal(read.maxBytes, MAX_CONTENT_BYTES)
+
+  const updated = '---\nname: alpha\ndescription: Alpha skill (edited)\ncategory: study\n---\n\n# Alpha\n\nNew body.\n'
+  const saved = await postAction({ action: 'skill.save', name: 'alpha', content: updated, baseHash: read.hash })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.result.hash, hashText(updated))
+  assert.equal(await readFile(join(skillDir, 'SKILL.md'), 'utf8'), updated)
+  assert.equal(saved.inventory.skills.find(skill => skill.name === 'alpha') !== undefined, true)
+  const leftovers = (await readdir(skillDir)).filter(entry => entry.includes('.tmp'))
+  assert.deepEqual(leftovers, [])
+
+  const fresh = await readContent('alpha')
+  assert.equal(fresh.hash, saved.result.hash)
+  assert.equal(fresh.content, updated)
+  // A stale base hash is rejected and leaves the file untouched.
+  const conflict = await postAction({ action: 'skill.save', name: 'alpha', content: 'stale write', baseHash: read.hash })
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.code, 'CONFLICT')
+  assert.equal(await readFile(join(skillDir, 'SKILL.md'), 'utf8'), updated)
+  // Forced overwrite is accepted when the user confirms the conflict.
+  const forced = await postAction({ action: 'skill.save', name: 'alpha', content: updated, baseHash: read.hash, force: true })
+  assert.equal(forced.ok, true)
+  const missingContent = await content(new Request(`http://localhost${CONTENT_ROUTE}?name=nope`))
+  assert.equal(missingContent.status, 404)
+  const missingContentBody = await missingContent.json()
+  assert.equal(missingContentBody.code, 'NOT_FOUND')
+
   const refreshResponse = await action(new Request('http://localhost/api/skill-manager/action', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -1120,4 +1164,129 @@ test('the host routes serve catalog, statistics and refresh end to end', async (
       // Effects are best-effort here.
     }
   }
+})
+
+/* ------------------------------------------------------------------------- */
+/* full-text preview and editing                                             */
+/* ------------------------------------------------------------------------- */
+
+test('full text: package, archived, virtual and oversized skills follow the read/edit rules', async () => {
+  const root = await mkdtemp(join(scratch, 'content-'))
+  const archivedDir = join(root, 'skills', '_archived', 'oldie')
+  await mkdir(archivedDir, { recursive: true })
+  const archivedFile = join(archivedDir, 'SKILL.md')
+  await writeFile(archivedFile, '# Archived body\n', 'utf8')
+  const pkgFile = join(root, 'node_modules', 'demo-pkg', 'skills', 'packaged', 'SKILL.md')
+  await mkdir(dirname(pkgFile), { recursive: true })
+  await writeFile(pkgFile, '# Packaged\n', 'utf8')
+  const flatRoot = join(root, 'flat-skills')
+  await mkdir(flatRoot, { recursive: true })
+  const flatFile = join(flatRoot, 'note.md')
+  await writeFile(flatFile, '# Flat note\n', 'utf8')
+  const bigFile = join(root, 'big-skills', 'huge', 'SKILL.md')
+  await mkdir(dirname(bigFile), { recursive: true })
+  await writeFile(bigFile, `# Big\n${'x'.repeat(MAX_CONTENT_BYTES + 10)}`, 'utf8')
+
+  const skills = [
+    { name: 'packaged', description: 'pkg', source: 'bundled', provider: 'filesystem', path: pkgFile, invocation: {} },
+    { name: 'note', description: 'flat', source: 'user-dsh', provider: 'filesystem', path: flatFile, invocation: {} },
+    { name: 'huge', description: 'big', source: 'user-dsh', provider: 'filesystem', path: bigFile, invocation: {} },
+    { name: 'synthetic', description: 'runtime', source: 'runtime', provider: 'runtime', invocation: {} },
+  ]
+  const ctx = {
+    skills: { snapshot: async () => ({ skills, complete: true }) },
+    get(service) {
+      if (service === 'agents') return { list: () => [] }
+      return undefined
+    },
+  }
+  const state = normalizeState({
+    version: 3,
+    categories: [],
+    assignments: {},
+    archive: [{
+      id: 'a1',
+      name: 'oldie',
+      kind: 'bundle',
+      root: join(root, 'skills'),
+      path: join(root, 'skills', 'oldie', 'SKILL.md'),
+      archivePath: archivedDir,
+      description: '',
+      whenToUse: '',
+      source: 'user-dsh',
+      provider: 'filesystem',
+      restoreTo: join(root, 'skills', 'oldie'),
+      linkedFrom: [],
+      archivedAt: 1,
+      mtimeMs: 1,
+      size: 16,
+    }],
+  })
+  const config = normalizeConfig({})
+  const read = async (name) => {
+    const response = await handleContent(ctx, config, state, new Request(`http://localhost/api/skill-manager/content?name=${name}`))
+    return { status: response.status, body: await response.json() }
+  }
+
+  const readOnly = await read('packaged')
+  assert.equal(readOnly.status, 200)
+  assert.equal(readOnly.body.editable, false)
+  assert.equal(readOnly.body.reason, 'readonly')
+  assert.equal(readOnly.body.content, '# Packaged\n')
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'packaged', content: 'hack', baseHash: readOnly.body.hash }),
+    /只读技能/,
+  )
+  assert.equal(await readFile(pkgFile, 'utf8'), '# Packaged\n')
+
+  const archived = await read('oldie')
+  assert.equal(archived.status, 200)
+  assert.equal(archived.body.editable, false)
+  assert.equal(archived.body.reason, 'archived')
+  assert.equal(archived.body.archived, true)
+  assert.equal(archived.body.content, '# Archived body\n')
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'oldie', content: 'changed', baseHash: archived.body.hash, force: true }),
+    /已归档/,
+  )
+  assert.equal(await readFile(archivedFile, 'utf8'), '# Archived body\n')
+
+  const virtual = await read('synthetic')
+  assert.equal(virtual.status, 200)
+  assert.equal(virtual.body.exists, false)
+  assert.equal(virtual.body.reason, 'virtual')
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'synthetic', content: 'x' }),
+    /没有独立的指令文件/,
+  )
+
+  await assert.rejects(() => read('huge'), /超过预览与编辑上限/)
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'note', content: 'x'.repeat(MAX_CONTENT_BYTES + 1), baseHash: hashText('# Flat note\n') }),
+    /超过编辑上限/,
+  )
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'note', content: 123 }),
+    /content must be a string/,
+  )
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'ghost', content: 'x' }),
+    /不存在或已被移走/,
+  )
+
+  // Flat skill: a matching hash saves; a missing or stale hash is rejected.
+  const next = '# Flat note\n\nMore.\n'
+  const saved = await actionSkillSave(ctx, config, state, { name: 'note', content: next, baseHash: hashText('# Flat note\n') })
+  assert.equal(saved.hash, hashText(next))
+  assert.equal(await readFile(flatFile, 'utf8'), next)
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'note', content: 'no hash' }),
+    /已被修改/,
+  )
+  await assert.rejects(
+    () => actionSkillSave(ctx, config, state, { name: 'note', content: 'stale', baseHash: hashText('# Flat note\n') }),
+    /已被修改/,
+  )
+  assert.equal(await readFile(flatFile, 'utf8'), next)
+  assert.deepEqual((await readdir(flatRoot)).filter(entry => entry.includes('.tmp')), [])
 })

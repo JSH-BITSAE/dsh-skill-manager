@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
     const ROUTE_INVENTORY = 'api/skill-manager/inventory'
     const ROUTE_ACTION = 'api/skill-manager/action'
     const ROUTE_HISTORY = 'api/skill-manager/history'
+    const ROUTE_CONTENT = 'api/skill-manager/content'
     /** How often a visible panel re-reads the inventory. */
     const POLL_MS = 30000
     /** Faster poll while the first statistics build is running. */
@@ -166,6 +167,32 @@ window.__ModuleLoader__.load({
       'notice.category.deleted': '已删除类别「{name}」',
       'notice.assigned': '已把「{name}」移到「{category}」',
       'notice.autoDone': '已重新分类：{groups} 个类别，{assigned} 个技能',
+      'action.fulltext': '全文',
+      'action.preview': '预览',
+      'action.edit': '编辑',
+      'action.saving': '保存中…',
+      'action.discard': '放弃修改',
+      'action.reload': '重新载入',
+      'action.overwrite': '强制覆盖',
+      'action.retry': '重试',
+      'dialog.content.title': '技能全文',
+      'editor.loading': '正在读取全文…',
+      'editor.empty': '文件为空。',
+      'editor.noFile': '这个技能没有独立的指令文件。',
+      'editor.readonly': '只读',
+      'editor.readonlyHint': '只读技能（来自已安装的包或内置目录）不能编辑',
+      'editor.readonlyArchived': '已归档的技能不能编辑，恢复后才能修改',
+      'editor.unsaved': '未保存',
+      'editor.chars': '{n} 字符',
+      'editor.lines': '{n} 行',
+      'editor.tooLarge': '超过 {max} 上限，无法保存',
+      'editor.discardBody': '有未保存的修改，关闭后将丢失。',
+      'editor.keepEditing': '继续编辑',
+      'editor.discardAndClose': '放弃并关闭',
+      'conflict.title': '磁盘上的文件已被改动',
+      'conflict.body': '为避免覆盖别处的修改，本次保存已停止。重新载入最新内容，或确认覆盖。',
+      'conflict.reloadHint': '重新载入会丢弃当前修改。',
+      'notice.saved': '已保存「{name}」',
       'dialog.detail.title': '技能详情',
       'dialog.detail.description': '描述',
       'dialog.detail.whenToUse': '何时使用',
@@ -386,6 +413,32 @@ window.__ModuleLoader__.load({
       'notice.category.deleted': 'Removed category “{name}”',
       'notice.assigned': 'Moved “{name}” to “{category}”',
       'notice.autoDone': 'Regrouped into {groups} categories ({assigned} skills)',
+      'action.fulltext': 'Full text',
+      'action.preview': 'Preview',
+      'action.edit': 'Edit',
+      'action.saving': 'Saving…',
+      'action.discard': 'Discard changes',
+      'action.reload': 'Reload',
+      'action.overwrite': 'Overwrite',
+      'action.retry': 'Retry',
+      'dialog.content.title': 'Skill full text',
+      'editor.loading': 'Reading the full text…',
+      'editor.empty': 'The file is empty.',
+      'editor.noFile': 'This skill has no instruction file of its own.',
+      'editor.readonly': 'Read-only',
+      'editor.readonlyHint': 'Read-only skills (from installed packages or bundled roots) cannot be edited',
+      'editor.readonlyArchived': 'Archived skills cannot be edited; restore the skill first',
+      'editor.unsaved': 'Unsaved',
+      'editor.chars': '{n} chars',
+      'editor.lines': '{n} lines',
+      'editor.tooLarge': 'Over the {max} limit; cannot save',
+      'editor.discardBody': 'There are unsaved changes; closing now discards them.',
+      'editor.keepEditing': 'Keep editing',
+      'editor.discardAndClose': 'Discard and close',
+      'conflict.title': 'The file changed on disk',
+      'conflict.body': 'The save was stopped so the other edit is not overwritten. Reload the latest content, or overwrite it deliberately.',
+      'conflict.reloadHint': 'Reloading discards the current edits.',
+      'notice.saved': 'Saved “{name}”',
       'dialog.detail.title': 'Skill details',
       'dialog.detail.description': 'Description',
       'dialog.detail.whenToUse': 'When to use',
@@ -662,6 +715,14 @@ window.__ModuleLoader__.load({
 
     async function fetchHistory(name) {
       const response = await fetch(`${ROUTE_HISTORY}?name=${encodeURIComponent(name)}`, {
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+      })
+      return readApiResponse(response)
+    }
+
+    async function fetchContent(name) {
+      const response = await fetch(`${ROUTE_CONTENT}?name=${encodeURIComponent(name)}`, {
         cache: 'no-store',
         headers: { accept: 'application/json' },
       })
@@ -1395,7 +1456,7 @@ window.__ModuleLoader__.load({
       return h(HistoryView, { state, t })
     }
 
-    function SkillDetailDialog({ item, archived, t, busy, categories = [], error, onClose, onArchive, onRestore, onDelete, onAssign = () => {} }) {
+    function SkillDetailDialog({ item, archived, t, busy, categories = [], error, onClose, onArchive, onRestore, onDelete, onAssign = () => {}, onFullText = () => {} }) {
       const usage = usageOf(item)
       const source = sourceDescriptor(t, item)
       const entries = [
@@ -1434,6 +1495,9 @@ window.__ModuleLoader__.load({
       // Actions first, close last (rightmost): the habitual close corner must
       // never be the position of a consequential action.
       const footer = []
+      if (item.kind !== 'virtual') {
+        footer.push(h(Button, { key: 'fulltext', disabled: busy, onClick: () => onFullText(item) }, t('action.fulltext')))
+      }
       if (archived === true) {
         footer.push(h(Button, { key: 'restore', variant: 'primary', disabled: busy, onClick: () => onRestore(item) }, t('action.restore')))
         footer.push(h(Button, { key: 'delete', variant: 'danger', disabled: busy, onClick: () => onDelete(item) }, t('action.delete')))
@@ -1590,6 +1654,378 @@ window.__ModuleLoader__.load({
     }
 
     /* --------------------------------------------------------------------- */
+    /* full-text preview and editor                                          */
+    /* --------------------------------------------------------------------- */
+
+    const MD_INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/g
+    const MD_LIST = /^\s*(?:[-*+]|\d+\.)\s+/
+    const MD_HEADING = /^(#{1,6})\s+(.*)$/
+    const MD_FENCE = /^\s*```/
+    const MD_TABLE_ROW = /^\s*\|.*\|\s*$/
+    const MD_TABLE_SEP = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/
+
+    function mdInline(text, keyPrefix) {
+      const nodes = []
+      let last = 0
+      let index = 0
+      MD_INLINE.lastIndex = 0
+      let match = MD_INLINE.exec(text)
+      while (match !== null) {
+        if (match.index > last) nodes.push(text.slice(last, match.index))
+        const token = match[0]
+        if (token.startsWith('`')) {
+          nodes.push(h('code', { key: `${keyPrefix}-c${index}`, className: 'skm-md-code' }, token.slice(1, -1)))
+        } else if (token.startsWith('**')) {
+          nodes.push(h('strong', { key: `${keyPrefix}-b${index}` }, token.slice(2, -2)))
+        } else {
+          const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token)
+          if (link !== null && /^(https?:\/\/|mailto:)/i.test(link[2])) {
+            nodes.push(h('a', {
+              key: `${keyPrefix}-a${index}`,
+              className: 'skm-md-link',
+              href: link[2],
+              target: '_blank',
+              rel: 'noreferrer noopener',
+            }, link[1]))
+          } else {
+            nodes.push(token)
+          }
+        }
+        index += 1
+        last = match.index + token.length
+        match = MD_INLINE.exec(text)
+      }
+      if (last < text.length) nodes.push(text.slice(last))
+      return nodes
+    }
+
+    function mdSplitRow(row) {
+      return row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
+    }
+
+    /**
+     * Render a light Markdown preview: headings, paragraphs, lists, quotes,
+     * fenced code, rules and GFM tables. Raw HTML stays literal on purpose.
+     */
+    function renderSkillMarkdown(text) {
+      const lines = String(text ?? '').split('\n')
+      const blocks = []
+      let paragraph = []
+      let list = null
+      let key = 0
+      const flushParagraph = () => {
+        if (paragraph.length === 0) return
+        const body = paragraph.join(' ')
+        paragraph = []
+        blocks.push(h('p', { key: `p${key++}`, className: 'skm-md-p' }, mdInline(body, `p${key}`)))
+      }
+      const flushList = () => {
+        if (list === null) return
+        const Tag = list.ordered ? 'ol' : 'ul'
+        const items = list.items
+        list = null
+        blocks.push(h(Tag, { key: `l${key++}`, className: `skm-md-list${Tag === 'ol' ? ' skm-md-list-ol' : ''}` },
+          items.map((item, itemIndex) => h('li', { key: `li${itemIndex}` }, mdInline(item, `li${key}-${itemIndex}`)))))
+      }
+      const flushAll = () => {
+        flushParagraph()
+        flushList()
+      }
+      let index = 0
+      while (index < lines.length) {
+        const line = lines[index]
+        if (MD_FENCE.test(line)) {
+          flushAll()
+          index += 1
+          const code = []
+          while (index < lines.length && !MD_FENCE.test(lines[index])) {
+            code.push(lines[index])
+            index += 1
+          }
+          index += 1
+          blocks.push(h('pre', { key: `code${key++}`, className: 'skm-md-pre' }, h('code', null, code.join('\n'))))
+          continue
+        }
+        if (/^\s*$/.test(line)) {
+          flushAll()
+          index += 1
+          continue
+        }
+        const heading = MD_HEADING.exec(line)
+        if (heading !== null) {
+          flushAll()
+          const level = Math.min(4, heading[1].length)
+          blocks.push(h(`h${level + 1}`, { key: `h${key++}`, className: `skm-md-h skm-md-h${level}` }, mdInline(heading[2], `h${key}`)))
+          index += 1
+          continue
+        }
+        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+          flushAll()
+          blocks.push(h('hr', { key: `hr${key++}`, className: 'skm-md-hr' }))
+          index += 1
+          continue
+        }
+        if (MD_TABLE_ROW.test(line)) {
+          flushAll()
+          const rawRows = []
+          while (index < lines.length && MD_TABLE_ROW.test(lines[index])) {
+            rawRows.push(lines[index])
+            index += 1
+          }
+          const parsedRows = rawRows.map(mdSplitRow)
+          const hasHeader = rawRows.length > 1 && MD_TABLE_SEP.test(rawRows[1].replace(/\s/g, ''))
+          const header = hasHeader ? parsedRows[0] : null
+          const rest = hasHeader ? parsedRows.slice(2) : parsedRows
+          blocks.push(h('div', { key: `tbl${key++}`, className: 'skm-md-table-wrap' },
+            h('table', { className: 'skm-md-table' },
+              header === null ? null : h('thead', null, h('tr', null, header.map((cell, cellIndex) => h('th', { key: `th${cellIndex}` }, mdInline(cell, `th${cellIndex}`))))),
+              rest.length === 0 ? null : h('tbody', null, rest.map((row, rowIndex) => h('tr', { key: `tr${rowIndex}` }, row.map((cell, cellIndex) => h('td', { key: `td${rowIndex}-${cellIndex}` }, mdInline(cell, `td${rowIndex}-${cellIndex}`)))))),
+            ),
+          ))
+          continue
+        }
+        if (MD_LIST.test(line)) {
+          flushParagraph()
+          const ordered = /^\s*\d+\./.test(line)
+          if (list === null || list.ordered !== ordered) {
+            flushList()
+            list = { ordered, items: [] }
+          }
+          list.items.push(line.replace(MD_LIST, ''))
+          index += 1
+          continue
+        }
+        if (/^\s*>\s?/.test(line)) {
+          flushAll()
+          blocks.push(h('blockquote', { key: `q${key++}`, className: 'skm-md-quote' }, mdInline(line.replace(/^\s*>\s?/, ''), `q${key}`)))
+          index += 1
+          continue
+        }
+        flushList()
+        paragraph.push(line.trim())
+        index += 1
+      }
+      flushAll()
+      if (blocks.length === 0) return null
+      return blocks
+    }
+
+    /**
+     * Full-text dialog: preview the skill's Markdown and (for editable
+     * filesystem skills) edit it. Saves are version-guarded by the content
+     * hash from the last read, so a concurrent disk change surfaces as a
+     * conflict instead of being overwritten silently.
+     */
+    function SkillContentDialog({ item, t, onClose, onSaved }) {
+      const [phase, setPhase] = useState('loading')
+      const [info, setInfo] = useState(null)
+      const [content, setContent] = useState('')
+      const [original, setOriginal] = useState('')
+      const [hash, setHash] = useState('')
+      const [mode, setMode] = useState('preview')
+      const [error, setError] = useState(null)
+      const [conflict, setConflict] = useState(false)
+      const [saving, setSaving] = useState(false)
+      const [confirmDiscard, setConfirmDiscard] = useState(false)
+      const aliveRef = useRef(true)
+      const busyRef = useRef(false)
+      busyRef.current = saving
+
+      useEffect(() => {
+        aliveRef.current = true
+        return () => { aliveRef.current = false }
+      }, [])
+
+      const applyLoaded = useCallback((data) => {
+        setInfo(data)
+        setError(null)
+        setConflict(false)
+        setConfirmDiscard(false)
+        if (data.exists === false) {
+          setContent('')
+          setOriginal('')
+          setHash('')
+        } else {
+          setContent(data.content ?? '')
+          setOriginal(data.content ?? '')
+          setHash(data.hash ?? '')
+        }
+        setMode('preview')
+        setPhase('ready')
+      }, [])
+
+      const load = useCallback(async () => {
+        setPhase('loading')
+        setError(null)
+        try {
+          const data = await fetchContent(item.name)
+          if (aliveRef.current) applyLoaded(data)
+        } catch (err) {
+          if (!aliveRef.current) return
+          setPhase('error')
+          setError(err instanceof Error ? err.message : String(err))
+        }
+      }, [applyLoaded, item.name])
+
+      useEffect(() => {
+        void load()
+      }, [load])
+
+      const editable = info?.editable === true && info?.exists === true
+      const dirty = phase === 'ready' && content !== original
+      const chars = [...content].length
+      const lines = content === '' ? 0 : content.split('\n').length
+      const maxBytes = typeof info?.maxBytes === 'number' ? info.maxBytes : 0
+      let bytes = content.length * 3
+      try {
+        bytes = new TextEncoder().encode(content).length
+      } catch {
+        bytes = content.length * 3
+      }
+      const tooLarge = maxBytes > 0 && bytes > maxBytes
+      const readOnlyTitle = info?.archived === true ? t('editor.readonlyArchived') : t('editor.readonlyHint')
+
+      const requestClose = useCallback(() => {
+        if (busyRef.current) return
+        if (dirty) {
+          setConfirmDiscard(true)
+          return
+        }
+        onClose()
+      }, [dirty, onClose])
+
+      const discardEdits = useCallback(() => {
+        if (conflict) {
+          void load()
+          return
+        }
+        setContent(original)
+        setError(null)
+        setMode('preview')
+        setConfirmDiscard(false)
+      }, [conflict, load, original])
+
+      const save = useCallback(async (force) => {
+        if (busyRef.current || tooLarge) return
+        setSaving(true)
+        setError(null)
+        setConflict(false)
+        try {
+          const payload = { action: 'skill.save', name: item.name, content, baseHash: hash }
+          if (force === true) payload.force = true
+          const body = await postAction(payload)
+          if (!aliveRef.current) return
+          const result = body.result ?? {}
+          setOriginal(content)
+          setHash(typeof result.hash === 'string' && result.hash !== '' ? result.hash : hash)
+          setInfo(previous => (previous === null ? previous : {
+            ...previous,
+            exists: true,
+            editable: true,
+            size: result.size ?? previous.size,
+            mtimeMs: result.mtimeMs ?? previous.mtimeMs,
+          }))
+          setMode('preview')
+          setConfirmDiscard(false)
+          if (typeof onSaved === 'function') onSaved(result, body.inventory, item.name)
+        } catch (err) {
+          if (!aliveRef.current) return
+          if (err?.code === 'CONFLICT') setConflict(true)
+          else setError(err instanceof Error ? err.message : String(err))
+        } finally {
+          if (aliveRef.current) setSaving(false)
+        }
+      }, [content, hash, item.name, onSaved, tooLarge])
+
+      const footer = []
+      if (mode === 'edit' && editable) {
+        if (dirty) footer.push(h(Button, { key: 'discard', disabled: saving, onClick: discardEdits }, t('action.discard')))
+        footer.push(h(Button, {
+          key: 'save',
+          variant: 'primary',
+          disabled: saving || !dirty || tooLarge || phase !== 'ready',
+          onClick: () => { void save(false) },
+        }, saving ? t('action.saving') : t('action.save')))
+      } else if (editable) {
+        footer.push(h(Button, { key: 'edit', disabled: saving || phase !== 'ready', onClick: () => { setMode('edit'); setConfirmDiscard(false) } }, t('action.edit')))
+      }
+      footer.push(h(Button, { key: 'close', disabled: saving, onClick: requestClose, autofocus: true }, t('action.close')))
+
+      return h(Modal, {
+        title: `${t('dialog.content.title')} · ${item.name}`,
+        onClose: requestClose,
+        footer,
+        wide: true,
+        closeLabel: t('action.close'),
+        dismissible: !saving,
+      },
+        h('div', { className: 'skm-editor-meta' },
+          h('div', { className: 'skm-seg', role: 'group', 'aria-label': t('dialog.content.title') },
+            h('button', {
+              type: 'button',
+              className: `skm-seg-btn${mode === 'preview' ? ' skm-seg-on' : ''}`,
+              disabled: saving,
+              onClick: () => { setMode('preview'); setConfirmDiscard(false) },
+            }, t('action.preview')),
+            h('button', {
+              type: 'button',
+              className: `skm-seg-btn${mode === 'edit' ? ' skm-seg-on' : ''}`,
+              disabled: saving || !editable,
+              title: editable ? undefined : readOnlyTitle,
+              onClick: () => { setMode('edit'); setConfirmDiscard(false) },
+            }, t('action.edit')),
+          ),
+          dirty ? h('span', { className: 'skm-editor-dirty' }, '● ', t('editor.unsaved')) : null,
+          editable || phase !== 'ready' || info?.exists === false ? null : h('span', { className: 'skm-badge' }, t('editor.readonly')),
+          h('span', { className: 'skm-editor-spacer' }),
+          h('span', { className: 'skm-editor-count' }, t('editor.chars', { n: chars })),
+          h('span', { className: 'skm-editor-count' }, t('editor.lines', { n: lines })),
+          h('span', { className: `skm-editor-count${tooLarge ? ' skm-editor-count-over' : ''}` }, tooLarge ? t('editor.tooLarge', { max: formatBytes(maxBytes) }) : formatBytes(bytes)),
+        ),
+        info !== null && typeof info.path === 'string' && info.path !== ''
+          ? h('div', { className: 'skm-editor-path', title: info.path }, info.path)
+          : null,
+        h(ErrorNote, { text: phase === 'error' ? null : error }),
+        conflict ? h('div', { className: 'skm-conflict', role: 'alert' },
+          h('div', { className: 'skm-conflict-text' },
+            h('strong', null, t('conflict.title')),
+            h('span', null, t('conflict.body')),
+          ),
+          h('div', { className: 'skm-conflict-actions' },
+            h(Button, { disabled: saving, title: t('conflict.reloadHint'), onClick: () => { void load() } }, t('action.reload')),
+            h(Button, { variant: 'primary', disabled: saving || tooLarge, onClick: () => { void save(true) } }, t('action.overwrite')),
+          ),
+        ) : null,
+        confirmDiscard ? h(Banner, {
+          tone: 'warn',
+          action: h(React.Fragment, null,
+            h(Button, { disabled: saving, onClick: () => setConfirmDiscard(false) }, t('editor.keepEditing')),
+            h(Button, { variant: 'danger', disabled: saving, onClick: () => { setConfirmDiscard(false); onClose() } }, t('editor.discardAndClose')),
+          ),
+        }, t('editor.discardBody')) : null,
+        phase === 'loading'
+          ? h('div', { className: 'skm-editor-state' }, h(Spinner), t('editor.loading'))
+          : phase === 'error'
+            ? h('div', { className: 'skm-editor-state skm-editor-state-error' },
+              h('span', null, error ?? ''),
+              h(Button, { onClick: () => { void load() } }, t('action.retry')),
+            )
+            : info?.exists !== true
+              ? h('div', { className: 'skm-editor-state' }, t('editor.noFile'))
+              : mode === 'edit' && editable
+                ? h('textarea', {
+                  className: 'skm-editor-textarea',
+                  value: content,
+                  spellCheck: false,
+                  'aria-label': `${item.name} · ${t('action.edit')}`,
+                  onChange: (event) => { setContent(event.target.value); setError(null) },
+                })
+                : h('article', { className: 'skm-preview', 'data-skm-preview': 'true', 'aria-label': `${item.name} · ${t('action.preview')}` },
+                  content.trim() === '' ? h('p', { className: 'skm-md-empty' }, t('editor.empty')) : renderSkillMarkdown(content)),
+      )
+    }
+
+    /* --------------------------------------------------------------------- */
     /* page                                                                  */
     /* --------------------------------------------------------------------- */
 
@@ -1727,7 +2163,7 @@ window.__ModuleLoader__.load({
             && record.archivePath === item.archivePath)
           || record.name === item.name
         ))
-        if (dialog.kind === 'detail') {
+        if (dialog.kind === 'detail' || dialog.kind === 'content') {
           if (!activeExists && !archivedExists) {
             setDialog(null)
             setDialogError(null)
@@ -1807,6 +2243,27 @@ window.__ModuleLoader__.load({
       const restore = useCallback((item) => {
         void runAction(`restore:${item.name}`, { action: 'skill.restore', archivePath: item.archivePath }, 'notice.restored', { name: item.name })
       }, [runAction])
+
+      const closeContent = useCallback(() => {
+        setDialogError(null)
+        setDialog(previous => (previous !== null && previous.kind === 'content' && previous.item !== undefined
+          ? { kind: 'detail', item: previous.item }
+          : null))
+      }, [])
+
+      const handleContentSaved = useCallback((result, inventory, name) => {
+        if (inventory !== undefined && inventory !== null) {
+          store.applyInventory(inventory)
+          const fresh = inventory.skills.find(skill => skill.name === name)
+            ?? inventory.archived.find(record => record.name === name)
+          if (fresh !== undefined) {
+            setDialog(previous => (previous !== null && previous.kind === 'content' ? { kind: 'content', item: fresh } : previous))
+          }
+        } else {
+          void load(true).catch(() => {})
+        }
+        setNotice({ text: t('notice.saved', { name }), at: Date.now() })
+      }, [load, t])
 
       const refreshStats = useCallback(async () => {
         setRefreshing(true)
@@ -2185,6 +2642,14 @@ window.__ModuleLoader__.load({
           onClose: closeDialog,
           onConfirm: () => { void runAutoClassify() },
         })
+      } else if (dialog !== null && dialog.kind === 'content' && dialog.item !== undefined) {
+        dialogNode = h(SkillContentDialog, {
+          key: `content:${dialog.item.name}`,
+          item: dialog.item,
+          t,
+          onClose: closeContent,
+          onSaved: handleContentSaved,
+        })
       } else if (dialog !== null && dialog.item !== undefined) {
         if (dialog.kind === 'detail') {
           dialogNode = h(SkillDetailDialog, {
@@ -2201,6 +2666,7 @@ window.__ModuleLoader__.load({
             onRestore: restore,
             onDelete: requestDelete,
             onAssign: assignSkill,
+            onFullText: item => openDialog({ kind: 'content', item }),
           })
         } else if (dialog.kind === 'archive') {
           const archiveRoot = dialog.item.archiveRoot !== undefined && dialog.item.archiveRoot !== ''
@@ -2374,7 +2840,7 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
 .skm-banner{display:flex;align-items:flex-start;gap:9px;padding:9px 12px;border-radius:9px;border:1px solid var(--dsw-alias-border-l1,#e1e5ea);background:var(--dsw-alias-bg-layer-2,#f2f4f7);color:var(--dsw-alias-label-secondary,#57606a);font-size:13px}
 .skm-banner-icon{width:17px;height:17px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex:none;font-size:11px;font-weight:700;border:1px solid currentColor;margin-top:1px}
 .skm-banner-text{min-width:0;flex:1;overflow-wrap:anywhere}
-.skm-banner-action{flex:none;display:flex;align-items:center}
+.skm-banner-action{flex:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .skm-banner-warn{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary,#b45309));border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b45309) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#b45309) 8%,transparent)}
 .skm-banner-muted{color:var(--dsw-alias-label-secondary,#57606a);border-color:var(--dsw-alias-border-l1,#e1e5ea);background:var(--dsw-alias-bg-layer-2,#f2f4f7)}
 .skm-banner-error{color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545));border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 8%,transparent)}
@@ -2573,6 +3039,52 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
 .skm-cat-count{flex:none;font-size:13px;color:var(--dsw-alias-label-tertiary,#8c959f);white-space:nowrap}
 .skm-cat-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none}
 .skm-cat-hint{font-size:13px;color:var(--dsw-alias-label-secondary,#57606a)}
+/* full-text preview and editor */
+.skm-editor-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;color:var(--dsw-alias-label-secondary,#57606a)}
+.skm-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:color-mix(in srgb,var(--dsw-alias-label-primary,#1f2328) 6%,transparent);gap:2px}
+.skm-seg-btn{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#57606a);font:inherit;font-size:13px;font-weight:500;padding:4px 12px;border-radius:6px;cursor:pointer}
+.skm-seg-btn:hover:not(:disabled){color:var(--dsw-alias-label-primary,#1f2328)}
+.skm-seg-btn:disabled{opacity:.45;cursor:not-allowed}
+.skm-seg-btn:focus-visible{outline:2px solid color-mix(in srgb,var(--skm-primary) 55%,transparent);outline-offset:0}
+.skm-seg-on{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1f2328);font-weight:600;box-shadow:var(--dsw-shadow-lv1,0 1px 2px #00000012)}
+.skm-editor-dirty{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary,#b45309));font-weight:600;white-space:nowrap}
+.skm-editor-spacer{flex:1}
+.skm-editor-count{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12.5px;color:var(--dsw-alias-label-tertiary,#8c959f)}
+.skm-editor-count-over{color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545))}
+.skm-editor-path{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;color:var(--dsw-alias-label-tertiary,#8c959f);overflow-wrap:anywhere;margin-top:-4px}
+.skm-editor-state{display:flex;align-items:center;justify-content:center;gap:10px;min-height:200px;font-size:13.5px;color:var(--dsw-alias-label-secondary,#57606a);border:1px dashed var(--dsw-alias-border-l2,#d0d7de);border-radius:10px;padding:18px;text-align:center;flex-wrap:wrap}
+.skm-editor-state-error{color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545))}
+.skm-editor-textarea{width:100%;box-sizing:border-box;min-height:340px;height:54vh;max-height:70vh;resize:vertical;border:1px solid var(--dsw-alias-border-l2,#d0d7de);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#1f2328);border-radius:10px;padding:12px 14px;font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono","Microsoft YaHei",monospace;font-size:13px;line-height:1.7;outline:none;tab-size:2}
+.skm-editor-textarea:focus{border-color:var(--skm-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--skm-primary) 13%,transparent)}
+.skm-preview{border:1px solid var(--dsw-alias-border-l1,#e1e5ea);background:var(--dsw-alias-bg-layer-2,#f6f8fa);border-radius:10px;padding:14px 18px;max-height:56vh;overflow:auto;min-height:160px;font-size:13.5px;line-height:1.72;color:var(--dsw-alias-label-primary,#1f2328);overflow-wrap:anywhere}
+.skm-md-h{margin:18px 0 8px;font-weight:650;line-height:1.4;letter-spacing:-.005em}
+.skm-md-h:first-child{margin-top:0}
+.skm-md-h1{font-size:19px;padding-bottom:6px;border-bottom:1px solid var(--dsw-alias-border-l1,#e1e5ea)}
+.skm-md-h2{font-size:16.5px}
+.skm-md-h3{font-size:15px}
+.skm-md-h4{font-size:14px;color:var(--dsw-alias-label-secondary,#57606a)}
+.skm-md-p{margin:0 0 10px}
+.skm-md-list{margin:0 0 11px;padding-left:22px}
+.skm-md-list li{margin:2px 0}
+.skm-md-list-ol{list-style:decimal}
+.skm-md-code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--dsw-alias-label-primary,#1f2328) 7%,transparent)}
+.skm-md-pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;line-height:1.65;margin:0 0 12px;padding:11px 13px;border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l1,#e1e5ea);overflow-x:auto}
+.skm-md-pre code{font-family:inherit;white-space:pre}
+.skm-md-quote{margin:0 0 11px;padding:2px 0 2px 12px;border-left:2px solid var(--dsw-alias-border-l2,#d0d7de);color:var(--dsw-alias-label-secondary,#57606a)}
+.skm-md-table-wrap{margin:0 0 13px;overflow-x:auto;border:1px solid var(--dsw-alias-border-l1,#e1e5ea);border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff)}
+.skm-md-table{width:100%;border-collapse:collapse;font-size:12.5px;line-height:1.55}
+.skm-md-table th,.skm-md-table td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,#e1e5ea);vertical-align:top}
+.skm-md-table tbody tr:last-child td{border-bottom:0}
+.skm-md-table th{font-weight:600;color:var(--dsw-alias-label-secondary,#57606a);background:var(--dsw-alias-bg-layer-2,#f2f4f7);white-space:nowrap}
+.skm-md-hr{border:0;border-top:1px solid var(--dsw-alias-border-l1,#e1e5ea);margin:16px 0}
+.skm-md-link{color:var(--dsw-alias-link,var(--skm-primary));text-decoration:none}
+.skm-md-link:hover{text-decoration:underline}
+.skm-md-empty{margin:0;color:var(--dsw-alias-label-tertiary,#8c959f)}
+.skm-conflict{display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 7%,transparent);border-radius:10px;padding:10px 12px}
+.skm-conflict-text{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 240px}
+.skm-conflict-text strong{font-size:13.5px;font-weight:600;color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545))}
+.skm-conflict-text span{font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary,#57606a)}
+.skm-conflict-actions{display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
 @keyframes skm-fade{from{opacity:0}to{opacity:1}}
 @keyframes skm-rise{from{opacity:0;transform:translateY(6px) scale(.99)}to{opacity:1;transform:none}}
 @media (max-width:760px){
@@ -2682,6 +3194,8 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         SkillDetailDialog,
         ConfirmDeleteDialog,
         CategoryManagerDialog,
+        SkillContentDialog,
+        renderSkillMarkdown,
         StatsPanel,
         UsageBlock,
         HistoryView,

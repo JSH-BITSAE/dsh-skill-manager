@@ -42,7 +42,7 @@
  */
 
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
@@ -60,6 +60,9 @@ export const inject = ['connection', 'skills']
 const INVENTORY_ROUTE = '/api/skill-manager/inventory'
 const ACTION_ROUTE = '/api/skill-manager/action'
 const HISTORY_ROUTE = '/api/skill-manager/history'
+const CONTENT_ROUTE = '/api/skill-manager/content'
+/** Upper bound for reading or saving one skill instruction file. */
+const MAX_CONTENT_BYTES = 512 * 1024
 
 /** Directory created beside a skill root to hold archived skills. */
 const ARCHIVE_DIR = '_archived'
@@ -1459,6 +1462,154 @@ async function actionCategoryAuto(ctx, config, state) {
   return { groups: categories.length, assigned: Object.keys(assignments).length, model: `${call.provider}/${call.model}` }
 }
 
+/* ------------------------------------------------------------------------- */
+/* full-text preview and editing of a skill's instruction file               */
+/* ------------------------------------------------------------------------- */
+
+function hashText(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex').slice(0, 32)
+}
+
+/**
+ * Resolve the instruction file for one skill. Active skills are always looked
+ * up through the live catalog — the browser only sends a skill name, never a
+ * path — and archived skills resolve to their archived copy (read-only).
+ */
+async function resolveContentTarget(ctx, config, state, skillName) {
+  const name = requireName(skillName)
+  const catalog = await collectCatalog(ctx, config)
+  const summary = catalog.skills.find(skill => String(skill.name) === name)
+  if (summary !== undefined) {
+    const path = typeof summary.path === 'string' ? summary.path : ''
+    const layout = describeLayout(path)
+    if (layout === undefined) {
+      return { name, exists: false, editable: false, reason: 'virtual', kind: 'virtual', path: '', root: '', archived: false }
+    }
+    const editable = isArchivable(summary, layout)
+    return {
+      name,
+      exists: true,
+      editable,
+      reason: editable ? '' : 'readonly',
+      kind: layout.kind,
+      path: layout.file,
+      root: layout.root,
+      archived: false,
+    }
+  }
+  const record = state.archive.find(entry => entry.name === name)
+  if (record !== undefined) {
+    return {
+      name,
+      exists: true,
+      editable: false,
+      reason: 'archived',
+      kind: record.kind,
+      path: record.kind === 'bundle' ? join(record.archivePath, 'SKILL.md') : record.archivePath,
+      root: record.root,
+      archived: true,
+    }
+  }
+  throw new ApiError(404, 'NOT_FOUND', '技能不存在或已被移走')
+}
+
+async function handleContent(ctx, config, state, request) {
+  if (request.method !== 'GET') throw new ApiError(405, 'METHOD_NOT_ALLOWED', 'GET is required')
+  const url = new URL(request.url, 'http://localhost')
+  const target = await resolveContentTarget(ctx, config, state, url.searchParams.get('name') ?? '')
+  const summary = { ok: true, name: target.name, editable: target.editable, reason: target.reason, archived: target.archived, kind: target.kind, path: target.path, root: target.root, maxBytes: MAX_CONTENT_BYTES }
+  if (target.exists === false) return json({ ...summary, exists: false })
+  let info
+  try {
+    info = await stat(target.path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return json({ ...summary, exists: false, reason: target.reason === '' ? 'missing' : target.reason })
+    throw new ApiError(500, 'READ_FAILED', `读取文件信息失败：${clip(error?.message ?? error, 200)}`)
+  }
+  if (!info.isFile()) return json({ ...summary, exists: false, editable: false, reason: 'missing' })
+  if (info.size > MAX_CONTENT_BYTES) {
+    throw new ApiError(413, 'TOO_LARGE', `文件有 ${info.size} 字节，超过预览与编辑上限 ${MAX_CONTENT_BYTES} 字节`)
+  }
+  let content
+  try {
+    content = await readFile(target.path, 'utf8')
+  } catch (error) {
+    throw new ApiError(500, 'READ_FAILED', `读取文件失败：${clip(error?.message ?? error, 200)}`)
+  }
+  return json({
+    ...summary,
+    exists: true,
+    content,
+    size: info.size,
+    mtimeMs: Math.round(info.mtimeMs),
+    hash: hashText(content),
+  })
+}
+
+/** Temp file + rename, falling back to a direct rewrite when rename is blocked. */
+async function writeFileTextAtomic(file, content) {
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  try {
+    await writeFile(temporary, content, 'utf8')
+  } catch (error) {
+    throw new ApiError(500, 'WRITE_FAILED', `无法写入临时文件：${clip(error?.message ?? error, 200)}`)
+  }
+  try {
+    await renameWithRetry(temporary, file)
+  } catch {
+    try {
+      await writeFile(file, content, 'utf8')
+    } catch (error) {
+      await unlink(temporary).catch(() => {})
+      throw new ApiError(500, 'WRITE_FAILED', `写入文件失败：${clip(error?.message ?? error, 200)}`)
+    }
+    await unlink(temporary).catch(() => {})
+  }
+}
+
+async function actionSkillSave(ctx, config, state, body) {
+  const target = await resolveContentTarget(ctx, config, state, body.name)
+  if (target.exists === false) {
+    if (target.reason === 'virtual') throw new ApiError(409, 'NOT_EDITABLE', '这个技能没有独立的指令文件，无法编辑')
+    throw new ApiError(404, 'NOT_FOUND', '技能的指令文件已不存在')
+  }
+  if (target.archived === true) throw new ApiError(409, 'READ_ONLY', '已归档的技能不能直接编辑，请先恢复')
+  if (target.editable !== true) throw new ApiError(403, 'READ_ONLY', '只读技能（来自已安装的包或内置目录）不能编辑')
+  // Defense in depth: only the instruction file directly inside its own skill
+  // root may be written, and never anything under node_modules.
+  const rel = relative(target.root, target.path)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel) || insideNodeModules(target.path) || insideNodeModules(target.root)) {
+    throw new ApiError(403, 'READ_ONLY', '拒绝写入技能目录之外的文件')
+  }
+  if (typeof body.content !== 'string') throw new ApiError(400, 'MISSING_CONTENT', 'content must be a string')
+  const bytes = Buffer.byteLength(body.content, 'utf8')
+  if (bytes > MAX_CONTENT_BYTES) throw new ApiError(413, 'TOO_LARGE', `内容有 ${bytes} 字节，超过编辑上限 ${MAX_CONTENT_BYTES} 字节`)
+  let before
+  try {
+    before = await readFile(target.path, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new ApiError(404, 'NOT_FOUND', '技能的指令文件已不存在')
+    throw new ApiError(500, 'READ_FAILED', `读取文件失败：${clip(error?.message ?? error, 200)}`)
+  }
+  if (body.force !== true && (typeof body.baseHash !== 'string' || body.baseHash !== hashText(before))) {
+    throw new ApiError(409, 'CONFLICT', '磁盘上的文件在打开后已被修改，请重新载入最新内容或确认覆盖')
+  }
+  await writeFileTextAtomic(target.path, body.content)
+  let after
+  try {
+    after = await stat(target.path)
+  } catch {
+    after = undefined
+  }
+  return {
+    name: target.name,
+    path: target.path,
+    size: after === undefined ? bytes : after.size,
+    mtimeMs: after === undefined ? Date.now() : Math.round(after.mtimeMs),
+    hash: hashText(body.content),
+  }
+}
+
 /** Default-model availability surfaced to the browser for the classify button. */
 function describeAi(ctx) {
   const info = { available: false, provider: '', model: '' }
@@ -2233,6 +2384,7 @@ async function handleAction(ctx, config, state, stats, request, serialize) {
       else if (action === 'category.delete') result = actionCategoryDelete(state, body)
       else if (action === 'category.assign') result = actionCategoryAssign(state, body)
       else if (action === 'category.auto') result = await actionCategoryAuto(ctx, config, state)
+      else if (action === 'skill.save') result = await actionSkillSave(ctx, config, state, body)
       else if (action === 'stats.refresh') result = { refreshed: true }
       else throw new ApiError(400, 'UNKNOWN_ACTION', `unknown action '${clip(action, 80)}'`)
       if (action.startsWith('category.')) await saveState(state)
@@ -2715,6 +2867,7 @@ export function apply(ctx, rawConfig) {
           await ensureState()
           const response = await handleAction(ctx, config, state, stats, request, serialize)
           cache.at = 0
+          historyCache.clear()
           return response
         } catch (error) {
           return fail(error)
@@ -2737,10 +2890,24 @@ export function apply(ctx, rawConfig) {
         }
       },
     })
+    const contentDispose = fetchRegistry.register({
+      path: CONTENT_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          await ensureState()
+          return await handleContent(ctx, config, state, request)
+        } catch (error) {
+          return fail(error)
+        }
+      },
+    })
     return async () => {
       await inventoryDispose()
       await actionDispose()
       await historyDispose()
+      await contentDispose()
     }
   }, 'skill-manager: routes')
 
@@ -2807,4 +2974,11 @@ export const __test = {
   streamClassification,
   describeAi,
   assignmentFor,
+  CONTENT_ROUTE,
+  MAX_CONTENT_BYTES,
+  hashText,
+  resolveContentTarget,
+  handleContent,
+  actionSkillSave,
+  writeFileTextAtomic,
 }

@@ -14,6 +14,8 @@ DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部
   `dsh-skill-filesystem` 只认 `<root>/<name>/SKILL.md` 与 `<root>/<name>.md`（深度一层），
   因此归档后 DSH 不会在系统提示的技能目录里列出它，`skill` 工具也无法加载它；下一次目录刷新即生效。
 - **已归档**：单独窗口列出归档项，可**恢复**（移回原位）或**彻底删除**（删除已归档的文件，需输入技能名确认）。
+- **全文预览与编辑**：详情弹窗底部「全文」打开指令文件（`SKILL.md` 或扁平 `.md`）——默认用轻量 Markdown 渲染预览，
+  切到「编辑」可改全文并保存；版本校验防止覆盖别处的修改，只读技能与归档技能只能预览。
 - **创建与修改记录 + git 状态**：详情弹窗里按需加载（不拖慢列表）——
   - 技能自身的创建时间、最近修改时间、目录里最近变动的文件（最多 8 个，按 mtime）；
   - 若技能所在目录在 git 仓库里：仓库、分支（或游离 HEAD）、**该技能路径**的未提交项与仓库整体未提交项、最近 6 条**触碰该技能的提交**（时间 + 摘要 + 短 hash）；
@@ -26,7 +28,7 @@ DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部
 
 ## 安装
 
-要求：DSH 0.3.0 或更新（Web profile）。。
+要求：DSH 0.3.0 或更新（Web profile）。
 
 **在 DSH Web 里装**：**Plugins** → 安装插件，填入 `github:JSH-BITSAE/dsh-skill-manager`，安装后启用本 bundle，再刷新页面（Ctrl+Shift+R）。
 
@@ -102,6 +104,21 @@ dsh plugin --profile web add "link:<本仓库路径>"
 并按当时的规则给每个技能建立归属，随后 `categoriesSeeded` 置回 false——**之后新出现的技能默认落在「未分类」**，直到手动归类或重新智能分类。
 规则本身（frontmatter `category:` 别名、名称关键词、描述兜底）只用于这次迁移，以及 `categoryOf` 的单元测试。
 
+## 全文预览与编辑
+
+- **入口**：详情弹窗底部按钮顺序为 `全文 | 归档 | 关闭`（只读技能为 `全文 | 关闭`，归档技能为 `全文 | 恢复 | 彻底删除 | 关闭`）。
+  只有带独立指令文件的技能显示「全文」：目录包读 `<技能目录>/SKILL.md`，扁平技能读 `<根目录>/<name>.md`；运行时虚拟技能没有文件，不显示入口。
+- **全文弹窗**：标题 `技能全文 · <技能名>`，元信息行有「预览 / 编辑」分段控件、未保存标记、字符数 / 行数 / 字节数，下一行显示指令文件路径。
+  - **预览**：内置轻量 Markdown 渲染，支持标题、段落、有序/无序列表、引用、围栏代码、分隔线、GFM 表格、行内代码、`**粗体**` 与 `http(s)://` / `mailto:` 链接（其他链接按原文显示，不生成可点击的 `javascript:` 等地址）；原始 HTML 按字面文本显示。
+  - **编辑**：等宽字体 textarea；有改动后出现「● 未保存」与「放弃修改」「保存」；保存成功回到预览并刷新清单（触发提示「已保存『技能名』」）。随后关闭全文弹窗回到详情时，创建/修改记录与来源信息重新读取。
+  - **未保存保护**：有未保存修改时点关闭（或 `Esc`）不会直接丢弃，先在弹窗内询问「继续编辑 / 放弃并关闭」；只读技能的分段「编辑」按钮禁用，悬停提示原因（包内/内置只读，或已归档需先恢复）。
+- **可写范围**：只有当前活动的、可归档的文件系统技能（用户技能根 / 自定义根，且不在 `node_modules` 内）。请求只携带技能名，服务端经实时技能清单解析出指令文件路径，并再次校验路径位于该技能根内、非 `node_modules`；已归档、`node_modules` 包内技能、虚拟技能一律拒绝写入。
+- **版本校验保存**：读取时服务端返回内容与 `hash`（`sha256` 前 32 位十六进制）。保存必须带打开时的 `baseHash`；磁盘内容若已被别处改动则返回 `409 CONFLICT`，文件保持不变。界面在弹窗内显示冲突横幅：
+  - 「重新载入」：丢弃当前草稿，重新读取磁盘上的最新内容；
+  - 「强制覆盖」：带 `force: true` 再次提交，用当前编辑内容覆盖磁盘内容（需用户在横幅上明确点按）。
+- **限制与写入**：单文件读写上限 512 KB（`MAX_CONTENT_BYTES`，读取超限返回 `413 TOO_LARGE`，编辑超限时保存按钮禁用并标红提示）；写入走「同目录临时文件 + rename」原子替换，rename 被占用时退回直接重写并清理临时文件；保存后清空历史缓存，重新扫描清单。
+- **接口**：`GET /api/skill-manager/content?name=<技能名>` 返回 `{ ok, exists, editable, reason, archived, kind, path, root, content, hash, size, mtimeMs, maxBytes }`（`reason` 为 `''` / `readonly` / `archived` / `virtual` / `missing`）；保存通过既有动作路由 `POST /api/skill-manager/action` 的 `{ action: "skill.save", name, content, baseHash, force? }`，成功返回 `{ result: { name, path, size, mtimeMs, hash }, inventory }`。
+
 ## 创建与修改记录 / git 状态怎么取
 
 - 详情弹窗打开时才请求 `GET /api/skill-manager/history?name=<技能名>`；列表与统计不受影响。
@@ -131,8 +148,8 @@ dsh plugin --profile web add "link:<本仓库路径>"
 
 ## 删除 / 归档按钮顺序
 
-技能详情弹窗右下角固定为「先动作、后关闭」：`归档 | 关闭`、`恢复 | 彻底删除 | 关闭`。
-关闭始终在最右（autofocus），避免把习惯性的关闭位置点成归档/删除。归档与删除确认弹窗仍是 `取消 | 确认`。
+技能详情弹窗右下角固定为「先动作、后关闭」：`全文 | 归档 | 关闭`、`全文 | 关闭`（只读）、`全文 | 恢复 | 彻底删除 | 关闭`（已归档）。
+关闭始终在最右（autofocus），避免把习惯性的关闭位置点成归档/删除。归档与删除确认弹窗仍是 `取消 | 确认`；全文弹窗中编辑态的按钮是 `放弃修改 | 保存 | 关闭`。
 
 ## 状态文件
 
@@ -187,6 +204,8 @@ $DSH_HOME/skills/
 ## 已知边界
 
 - 只能归档**文件系统来源**的技能；`node_modules` 内的内置/插件技能是「只读」。
+- 全文预览/编辑只针对技能的指令文件（`SKILL.md` 或扁平 `.md`），不提供技能目录里其他脚本、参考文件的编辑；不重写 frontmatter，修改元数据（如 `description`）需自行保持 YAML 格式正确。
+- 指令文件超过 512 KB 时不能预览或编辑；预览为轻量渲染，不执行 Markdown 内嵌 HTML，也不渲染 LaTeX 数学公式。
 - 统计以会话日志为准；日志出现前的技能使用无法回溯（本来就没有记录）。
 - 首次统计需要几秒（后台进行，不阻塞对话）；期间列表里的加载次数先显示旧的/空的。
 - 统计会包含子智能体会话与已归档会话里的加载。
@@ -197,8 +216,8 @@ $DSH_HOME/skills/
 ```powershell
 node --check index.js
 node --check client.js
-node --test tests/host.test.mjs      # 分类、目录布局、归档→恢复→删除、多帧 zstd 统计、增量追加
-node --test tests/client.test.mjs    # 真实 client bundle 的 React 服务端渲染冒烟测试
+node --test tests/host.test.mjs      # 分类、目录布局、归档→恢复→删除、多帧 zstd 统计、增量追加、全文读取与版本校验保存
+node --test tests/client.test.mjs    # 真实 client bundle 的 React 服务端渲染冒烟测试（含全文弹窗、Markdown 预览渲染）
 ```
 
 `tests/client.test.mjs` 从 `..\dsh-native-memory-ui\tests\runtime` 借 React 18；没有它时该测试自动跳过。
