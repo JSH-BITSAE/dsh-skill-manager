@@ -67,6 +67,7 @@ const {
   SkillManagerPage,
   SkillDetailDialog,
   ConfirmDeleteDialog,
+  CategoryManagerDialog,
   SkillRow,
   CategoryGroup,
   StatsPanel,
@@ -131,6 +132,7 @@ function inventory(overrides) {
         archivable: true,
         invocation: { model: true, user: true },
         category: 'compute',
+        categoryId: 'compute',
         declaredCategory: '',
         mtimeMs: now - 3600000,
         birthtimeMs: now - 86400000,
@@ -158,6 +160,7 @@ function inventory(overrides) {
         archivable: false,
         invocation: { model: true, user: true },
         category: 'system',
+        categoryId: 'system',
         declaredCategory: '',
         mtimeMs: now - 86400000,
         birthtimeMs: now - 86400000,
@@ -185,6 +188,7 @@ function inventory(overrides) {
         archivable: true,
         invocation: { model: false, user: true },
         category: 'files',
+        categoryId: 'files',
         declaredCategory: '',
         mtimeMs: now - 7200000,
         birthtimeMs: 0,
@@ -217,6 +221,7 @@ function inventory(overrides) {
         mtimeMs: now - 172800000,
         size: 512,
         category: 'other',
+        categoryId: '',
         sourceInfo: {
           kind: 'user',
           root: 'C:\\dsh\\data\\skills',
@@ -228,6 +233,12 @@ function inventory(overrides) {
       },
     ],
     roots: [{ path: 'C:\\dsh\\data\\skills', source: 'user-dsh' }],
+    categories: [
+      { id: 'compute', name: '计算与仿真', source: 'manual' },
+      { id: 'system', name: '系统与插件', source: 'seed' },
+      { id: 'files', name: '文件与整理', source: 'seed' },
+    ],
+    ai: { available: true, provider: 'fake', model: 'm1' },
     stats: {
       status: 'ready',
       progress: null,
@@ -408,6 +419,7 @@ test('detail dialog shows usage breakdown and metadata', { skip }, () => {
     archived: false,
     t,
     busy: false,
+    categories: data.categories,
     onClose: () => {},
     onArchive: () => {},
     onRestore: () => {},
@@ -455,7 +467,8 @@ test('delete confirmation requires the exact name', { skip }, () => {
 test('category group renders a collapsed body when collapsed', { skip }, () => {
   const data = inventory()
   const markup = render(runtime.React.createElement(CategoryGroup, {
-    category: 'compute',
+    groupKey: 'compute',
+    name: '计算与仿真',
     items: [data.skills[0]],
     collapsed: true,
     onToggle: () => {},
@@ -467,7 +480,8 @@ test('category group renders a collapsed body when collapsed', { skip }, () => {
   assert.match(markup, /计算与仿真/)
   assert.doesNotMatch(markup, /abaqus-compute/)
   const open = render(runtime.React.createElement(CategoryGroup, {
-    category: 'compute',
+    groupKey: 'compute',
+    name: '计算与仿真',
     items: [data.skills[0]],
     collapsed: false,
     onToggle: () => {},
@@ -617,6 +631,7 @@ test('the detail dialog renders the history section while loading', { skip }, ()
     archived: false,
     t,
     busy: false,
+    categories: data.categories,
     onClose: () => {},
     onArchive: () => {},
     onRestore: () => {},
@@ -633,6 +648,7 @@ test('detail dialog keeps close last, after archive', { skip }, () => {
     archived: false,
     t,
     busy: false,
+    categories: data.categories,
     onClose: () => {},
     onArchive: () => {},
     onRestore: () => {},
@@ -652,6 +668,7 @@ test('archived detail dialog keeps close last, after restore and delete', { skip
     archived: true,
     t,
     busy: false,
+    categories: data.categories,
     onClose: () => {},
     onArchive: () => {},
     onRestore: () => {},
@@ -673,4 +690,100 @@ test('SkillHistorySection starts in the loading state', { skip }, () => {
   }))
   assert.match(markup, /创建与修改/)
   assert.match(markup, /正在读取创建 \/ 修改记录/)
+})
+
+/* ------------------------------------------------------------------------- */
+/* editable categories + smart classification                                */
+/* ------------------------------------------------------------------------- */
+
+test('page renders category management and smart classify actions', { skip }, () => {
+  store.applyInventory(inventory())
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, />管理类别</)
+  assert.match(markup, />智能分类</)
+  const classifyButton = markup.match(/<button[^>]*title="智能分类 · m1"[^>]*>/)
+  assert.ok(classifyButton !== null, 'classify button shows the default model in its tooltip')
+  assert.doesNotMatch(classifyButton[0], /disabled/)
+  // Filter chips come from data.categories, not a fixed list.
+  assert.match(markup, /data-skm-filter="compute"[^>]*>计算与仿真</)
+  assert.match(markup, /data-skm-filter="system"/)
+  assert.match(markup, /data-skm-filter="files"/)
+})
+
+test('unassigned skills fall into an Uncategorized group and renamed categories show up', { skip }, () => {
+  const data = inventory()
+  data.categories = [
+    { id: 'cat-lessons', name: '课程与作业', source: 'auto' },
+    { id: 'cat-tools', name: '工具链', source: 'auto' },
+  ]
+  data.skills[0].categoryId = 'cat-lessons'
+  data.skills[1].categoryId = ''
+  data.skills[2].categoryId = 'cat-lessons'
+  store.applyInventory(data)
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  assert.match(markup, /课程与作业/)
+  assert.match(markup, /未分类/)
+  // An empty category shows neither a group nor a filter chip.
+  assert.doesNotMatch(markup, /工具链/)
+  assert.match(markup, /data-skm-filter="cat-lessons"[^>]*>课程与作业</)
+  assert.match(markup, /data-skm-filter=""[^>]*>未分类</)
+  // No skills are left in the old seeded categories, so those chips disappear.
+  assert.doesNotMatch(markup, /data-skm-filter="compute"/)
+  // Unclassified skills render under the Uncategorized header.
+  assert.match(markup, /data-skm-group="__unclassified__"/)
+})
+
+test('smart classify is disabled when no default model is available', { skip }, () => {
+  const data = inventory()
+  data.ai = { available: false, provider: '', model: '' }
+  store.applyInventory(data)
+  const markup = render(runtime.React.createElement(SkillManagerPage, {}))
+  const classifyButton = markup.match(/<button[^>]*title="还没有可用的默认模型，无法智能分类。"[^>]*>/)
+  assert.ok(classifyButton !== null)
+  assert.match(classifyButton[0], /disabled/)
+})
+
+test('detail dialog offers a category select to move the skill', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(SkillDetailDialog, {
+    item: data.skills[0],
+    archived: false,
+    t,
+    busy: false,
+    categories: data.categories,
+    onClose: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+    onAssign: () => {},
+  }))
+  assert.match(markup, /<select[^>]*aria-label="分类"/)
+  assert.match(markup, /<option value="">未分类<\/option>/)
+  assert.match(markup, /<option value="compute"[^>]*>计算与仿真<\/option>/)
+  assert.match(markup, /<option value="compute"[^>]*selected=""[^>]*>计算与仿真<\/option>/)
+  assert.match(markup, /<option value="system"[^>]*>系统与插件<\/option>/)
+})
+
+test('category manager dialog lists categories with counts and a create row', { skip }, () => {
+  const data = inventory()
+  const markup = render(runtime.React.createElement(CategoryManagerDialog, {
+    categories: data.categories,
+    counts: { compute: 1, system: 1, files: 1 },
+    t,
+    busy: false,
+    error: null,
+    onClose: () => {},
+    onCreate: () => {},
+    onRename: () => {},
+    onDelete: () => {},
+  }))
+  assert.match(markup, /管理类别/)
+  assert.match(markup, /value="计算与仿真"/)
+  assert.match(markup, /value="系统与插件"/)
+  assert.match(markup, /1 个技能/)
+  assert.match(markup, /新建类别/)
+  assert.match(markup, /新类别名称（1–24 个字符）/)
+  assert.match(markup, /data-skm-category="compute"/)
+  // No category is being deleted in the initial state.
+  assert.doesNotMatch(markup, /确认删除/)
 })

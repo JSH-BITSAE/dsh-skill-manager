@@ -180,6 +180,24 @@ const CATEGORY_RULES = [
 
 const CATEGORY_KEYS = [...CATEGORY_RULES.map(rule => rule.key), 'other']
 
+/** Names used only to seed editable categories when upgrading an old state file. */
+const DEFAULT_CATEGORY_NAMES = {
+  study: '解题与课程',
+  research: '科研与文献',
+  compute: '计算与仿真',
+  writing: '写作与汇报',
+  visual: '绘图与图像',
+  web: '网页与检索',
+  system: '系统与插件',
+  files: '文件与整理',
+  other: '其他',
+}
+
+/** Persisted state schema version. */
+const STATE_VERSION = 3
+/** Ids/names reserved for the implicit "unclassified" bucket. */
+const RESERVED_CATEGORY_NAMES = new Set(['未分类', 'uncategorized'])
+
 /** Aliases accepted from a skill's frontmatter `category:` field. */
 const CATEGORY_ALIASES = new Map()
 for (const rule of CATEGORY_RULES) {
@@ -1048,12 +1066,25 @@ function createStatsEngine(config, ensureLoaded, getState, persist) {
 /* persisted state (archive manifest + statistics cache)                     */
 /* ------------------------------------------------------------------------- */
 
+function seedCategories() {
+  return CATEGORY_KEYS.map(key => ({
+    id: `seed-${key}`,
+    name: DEFAULT_CATEGORY_NAMES[key] ?? key,
+    source: 'seed',
+    createdAt: 0,
+  }))
+}
+
 function emptyState() {
   return {
-    version: 2,
+    version: STATE_VERSION,
     roots: [],
     archive: [],
     stats: emptyStatsCache(),
+    categories: seedCategories(),
+    assignments: {},
+    /** True while a pre-v3 state still needs its rule categories applied once. */
+    categoriesSeeded: true,
   }
 }
 
@@ -1116,6 +1147,38 @@ function normalizeState(raw) {
     }
   }
   state.stats = normalizeStats(raw.stats)
+  if (Array.isArray(raw.categories)) {
+    const seenIds = new Set()
+    const seenNames = new Set()
+    const categories = []
+    for (const entry of raw.categories) {
+      if (entry === null || typeof entry !== 'object') continue
+      const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+      const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+      if (id === '' || name === '' || name.length > 40) continue
+      const lower = name.toLowerCase()
+      if (seenIds.has(id) || seenNames.has(lower) || RESERVED_CATEGORY_NAMES.has(lower)) continue
+      seenIds.add(id)
+      seenNames.add(lower)
+      const source = entry.source === 'auto' || entry.source === 'seed' ? entry.source : 'manual'
+      categories.push({
+        id,
+        name,
+        source,
+        createdAt: Number.isSafeInteger(entry.createdAt) && entry.createdAt > 0 ? entry.createdAt : 0,
+      })
+    }
+    state.categories = categories
+    state.assignments = {}
+    if (raw.assignments !== null && typeof raw.assignments === 'object' && !Array.isArray(raw.assignments)) {
+      for (const [skillName, categoryId] of Object.entries(raw.assignments)) {
+        if (skillName !== '' && typeof categoryId === 'string' && seenIds.has(categoryId)) {
+          state.assignments[skillName] = categoryId
+        }
+      }
+    }
+    state.categoriesSeeded = raw.categoriesSeeded === true && categories.some(category => category.source === 'seed')
+  }
   return state
 }
 
@@ -1139,10 +1202,13 @@ async function saveState(state) {
   const file = stateFile()
   await mkdir(dirname(file), { recursive: true })
   const body = {
-    version: 2,
+    version: STATE_VERSION,
     roots: state.roots,
     archive: state.archive,
     stats: state.stats,
+    categories: state.categories,
+    assignments: state.assignments,
+    categoriesSeeded: state.categoriesSeeded === true,
   }
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
   await writeFile(temporary, `${JSON.stringify(body)}\n`, 'utf8')
@@ -1176,6 +1242,237 @@ function categoryOf(summary, frontmatter) {
   if (byName !== undefined) return byName
   const prose = `${summary.description ?? ''}\n${summary.whenToUse ?? ''}`
   return matchCategory(prose) ?? 'other'
+}
+
+/* ------------------------------------------------------------------------- */
+/* editable categories                                                       */
+/* ------------------------------------------------------------------------- */
+
+function cleanCategoryName(value) {
+  if (typeof value !== 'string') return ''
+  const name = value.replace(/\s+/g, ' ').trim()
+  if (name === '' || name.length > 24) return ''
+  return name
+}
+
+function requireCategoryName(value) {
+  const name = cleanCategoryName(value)
+  if (name === '') throw new ApiError(422, 'INVALID_CATEGORY', '类别名称需要 1–24 个字符')
+  if (RESERVED_CATEGORY_NAMES.has(name.toLowerCase())) {
+    throw new ApiError(422, 'INVALID_CATEGORY', `“${name}”是保留给未分类技能的名称`)
+  }
+  return name
+}
+
+function assertUniqueCategoryName(state, name, exceptId) {
+  const lower = name.toLowerCase()
+  const clash = state.categories.find(category => category.id !== exceptId && category.name.toLowerCase() === lower)
+  if (clash !== undefined) throw new ApiError(409, 'CATEGORY_EXISTS', `已经有名为“${clash.name}”的类别`)
+}
+
+function assignmentFor(state, skillName) {
+  const id = state.assignments[skillName]
+  if (typeof id !== 'string' || id === '') return ''
+  return state.categories.some(category => category.id === id) ? id : ''
+}
+
+function actionCategoryCreate(state, body) {
+  const name = requireCategoryName(body.name)
+  assertUniqueCategoryName(state, name, '')
+  const category = { id: `cat-${randomUUID().slice(0, 8)}`, name, source: 'manual', createdAt: Date.now() }
+  state.categories.push(category)
+  return { category }
+}
+
+function actionCategoryRename(state, body) {
+  const id = typeof body.id === 'string' ? body.id : ''
+  const category = state.categories.find(entry => entry.id === id)
+  if (category === undefined) throw new ApiError(404, 'NOT_FOUND', '这个类别已经不存在了')
+  const name = requireCategoryName(body.name)
+  assertUniqueCategoryName(state, name, id)
+  category.name = name
+  category.source = 'manual'
+  return { category }
+}
+
+function actionCategoryDelete(state, body) {
+  const id = typeof body.id === 'string' ? body.id : ''
+  const category = state.categories.find(entry => entry.id === id)
+  if (category === undefined) throw new ApiError(404, 'NOT_FOUND', '这个类别已经不存在了')
+  state.categories = state.categories.filter(entry => entry.id !== id)
+  let unassigned = 0
+  for (const [skillName, categoryId] of Object.entries(state.assignments)) {
+    if (categoryId === id) {
+      delete state.assignments[skillName]
+      unassigned += 1
+    }
+  }
+  return { id, unassigned }
+}
+
+function actionCategoryAssign(state, body) {
+  const skillName = requireName(body.name)
+  const categoryId = typeof body.categoryId === 'string' ? body.categoryId : ''
+  if (categoryId === '') {
+    delete state.assignments[skillName]
+    return { name: skillName, categoryId: '' }
+  }
+  if (!state.categories.some(category => category.id === categoryId)) {
+    throw new ApiError(404, 'NOT_FOUND', '这个类别已经不存在了')
+  }
+  state.assignments[skillName] = categoryId
+  return { name: skillName, categoryId }
+}
+
+const CLASSIFY_SYSTEM_PROMPT = [
+  '你是技能分类助手。输入是一组本机技能，每行格式为「- 技能名: 描述」。',
+  '请按用途把这些技能分成若干互不重叠的类别，要求：',
+  '1. 类别名用简体中文，2–8 个字，具体、有辨识度（例如「课程作业」「文档排版」「数据处理」「开发调试」）；',
+  '2. 每个类别 2–10 个技能，同类技能聚在一起；',
+  '3. 每个技能必须且只能出现在一个类别里，技能名逐字照抄；',
+  '4. 不要创建「未分类」「其他」这类兜底类别；',
+  '5. 只输出一个 JSON 对象，不要解释，不要 Markdown 代码块。格式：',
+  '{"groups":[{"name":"类别名","skills":["技能名1","技能名2"]}]}',
+].join('\n')
+
+function buildClassificationInput(skills) {
+  return skills.map((skill) => {
+    const description = String(skill.description ?? '').replace(/\s+/g, ' ').trim()
+    return `- ${skill.name}: ${clip(description, 110)}`
+  }).join('\n')
+}
+
+/** One independent default-model call used only for reclassification. */
+async function streamClassification(ctx, text) {
+  const llm = ctx.get('llm')
+  if (llm === null || llm === undefined || typeof llm.stream !== 'function') {
+    throw new ApiError(503, 'NO_LLM', '当前环境没有可用的模型服务，无法智能分类')
+  }
+  let selection = {}
+  try {
+    selection = ctx.get('agentDefaultModel')?.currentSelection?.() ?? {}
+  } catch {
+    selection = {}
+  }
+  const provider = typeof selection.provider === 'string' ? selection.provider : ''
+  const model = typeof selection.model === 'string' ? selection.model : ''
+  if (provider === '' || model === '') {
+    throw new ApiError(503, 'NO_MODEL', '还没有设置默认模型，无法智能分类')
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('classification timeout')), 90000)
+  let output = ''
+  let finish = null
+  try {
+    const stream = llm.stream({
+      provider,
+      model,
+      system: CLASSIFY_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+      maxTokens: 4000,
+      signal: controller.signal,
+    })
+    for await (const chunk of stream) {
+      if (chunk === null || typeof chunk !== 'object') continue
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') output += chunk.text
+      else if (chunk.type === 'finish') finish = chunk.reason ?? null
+    }
+  } catch (error) {
+    if (controller.signal.aborted) throw new ApiError(504, 'MODEL_TIMEOUT', '模型响应超时，请稍后重试')
+    throw new ApiError(502, 'MODEL_FAILED', `模型调用失败：${clip(error?.message ?? error, 200)}`)
+  } finally {
+    clearTimeout(timer)
+  }
+  if (finish !== null && (finish.kind === 'error' || finish.kind === 'aborted')) {
+    const detail = finish.failure?.message ?? finish.failure?.code ?? '未知错误'
+    throw new ApiError(502, 'MODEL_FAILED', `模型调用失败：${clip(detail, 200)}`)
+  }
+  return { text: output, provider, model }
+}
+
+/** Parse the model's JSON; keep only known skill names, one group per skill. */
+function parseClassification(rawText, knownNames) {
+  let raw = String(rawText ?? '').trim()
+  raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim()
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) throw new ApiError(502, 'BAD_MODEL_OUTPUT', '模型没有返回可解析的分类结果，请重试')
+  let parsed
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1))
+  } catch {
+    throw new ApiError(502, 'BAD_MODEL_OUTPUT', '模型返回的分类结果不是合法 JSON，请重试')
+  }
+  const groups = Array.isArray(parsed?.groups) ? parsed.groups : []
+  const used = new Set()
+  const result = []
+  for (const entry of groups) {
+    if (entry === null || typeof entry !== 'object') continue
+    const name = cleanCategoryName(typeof entry.name === 'string' ? entry.name : '')
+    if (name === '' || RESERVED_CATEGORY_NAMES.has(name.toLowerCase())) continue
+    let existing = result.find(group => group.name.toLowerCase() === name.toLowerCase())
+    const members = Array.isArray(entry.skills) ? entry.skills : []
+    for (const candidate of members) {
+      const skillName = typeof candidate === 'string' ? candidate.trim() : ''
+      if (skillName === '' || !knownNames.has(skillName) || used.has(skillName)) continue
+      used.add(skillName)
+      if (existing === undefined) {
+        existing = { name, skills: [] }
+        result.push(existing)
+      }
+      existing.skills.push(skillName)
+    }
+    if (result.length >= 30) break
+  }
+  return result.filter(group => group.skills.length > 0)
+}
+
+async function actionCategoryAuto(ctx, config, state) {
+  const catalog = await collectCatalog(ctx, config)
+  const skills = catalog.skills.map(summary => ({
+    name: String(summary.name),
+    description: typeof summary.description === 'string' ? summary.description : '',
+  }))
+  if (skills.length === 0) throw new ApiError(409, 'NO_SKILLS', '当前没有可分类的技能')
+  const call = await streamClassification(ctx, `共 ${skills.length} 个技能：\n${buildClassificationInput(skills)}`)
+  const groups = parseClassification(call.text, new Set(skills.map(skill => skill.name)))
+  if (groups.length === 0) throw new ApiError(502, 'BAD_MODEL_OUTPUT', '模型没有给出有效的分类，请重试')
+  const now = Date.now()
+  const previous = new Map(state.categories.map(category => [category.name.trim().toLowerCase(), category]))
+  const reused = new Set()
+  const categories = []
+  const assignments = {}
+  for (const group of groups) {
+    let category = previous.get(group.name.toLowerCase())
+    if (category !== undefined && !reused.has(category.id)) {
+      reused.add(category.id)
+      category = { id: category.id, name: group.name, source: 'auto', createdAt: category.createdAt }
+    } else {
+      category = { id: `cat-${randomUUID().slice(0, 8)}`, name: group.name, source: 'auto', createdAt: now }
+    }
+    categories.push(category)
+    for (const skillName of group.skills) assignments[skillName] = category.id
+  }
+  state.categories = categories
+  state.assignments = assignments
+  state.categoriesSeeded = false
+  return { groups: categories.length, assigned: Object.keys(assignments).length, model: `${call.provider}/${call.model}` }
+}
+
+/** Default-model availability surfaced to the browser for the classify button. */
+function describeAi(ctx) {
+  const info = { available: false, provider: '', model: '' }
+  try {
+    const llm = ctx.get('llm')
+    const selection = ctx.get('agentDefaultModel')?.currentSelection?.() ?? {}
+    info.provider = typeof selection.provider === 'string' ? selection.provider : ''
+    info.model = typeof selection.model === 'string' ? selection.model : ''
+    info.available = llm !== null && llm !== undefined && typeof llm.stream === 'function'
+      && info.provider !== '' && info.model !== ''
+  } catch {
+    // Optional services: the button stays disabled.
+  }
+  return info
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1646,7 +1943,25 @@ async function buildInventory(ctx, config, state, stats, options) {
     rootsChanged = rememberRoot(state, record.root, record.source) || rootsChanged
   }
 
-  if (rootsChanged) {
+  // One-time migration: a pre-v3 state keeps the rule-based groups by turning
+  // them into ordinary editable categories and assignments, then never
+  // recomputes them again.
+  let categoriesChanged = false
+  if (state.categoriesSeeded === true) {
+    const known = new Set(state.categories.map(category => category.id))
+    for (const skill of skills) {
+      if (state.assignments[skill.name] === undefined) {
+        const seedId = `seed-${skill.category}`
+        if (known.has(seedId)) state.assignments[skill.name] = seedId
+      }
+    }
+    state.categoriesSeeded = false
+    categoriesChanged = true
+  }
+  for (const skill of skills) skill.categoryId = assignmentFor(state, skill.name)
+  for (const record of archived) record.categoryId = assignmentFor(state, record.name)
+
+  if (rootsChanged || categoriesChanged) {
     try {
       await saveState(state)
     } catch {
@@ -1664,6 +1979,8 @@ async function buildInventory(ctx, config, state, stats, options) {
       scopes: catalog.scopes,
       warnings: catalog.warnings,
     },
+    categories: state.categories.map(category => ({ id: category.id, name: category.name, source: category.source })),
+    ai: describeAi(ctx),
     skills: skills.sort((left, right) => left.name.localeCompare(right.name)),
     archived: archived.sort((left, right) => right.archivedAt - left.archivedAt),
     roots: state.roots,
@@ -1911,8 +2228,14 @@ async function handleAction(ctx, config, state, stats, request, serialize) {
       if (action === 'skill.archive') result = await actionArchive(ctx, config, state, body)
       else if (action === 'skill.restore') result = await actionRestore(state, body)
       else if (action === 'skill.delete') result = await actionDelete(state, body)
+      else if (action === 'category.create') result = actionCategoryCreate(state, body)
+      else if (action === 'category.rename') result = actionCategoryRename(state, body)
+      else if (action === 'category.delete') result = actionCategoryDelete(state, body)
+      else if (action === 'category.assign') result = actionCategoryAssign(state, body)
+      else if (action === 'category.auto') result = await actionCategoryAuto(ctx, config, state)
       else if (action === 'stats.refresh') result = { refreshed: true }
       else throw new ApiError(400, 'UNKNOWN_ACTION', `unknown action '${clip(action, 80)}'`)
+      if (action.startsWith('category.')) await saveState(state)
     })
     if (action === 'stats.refresh') await stats.refresh({ force: true })
     const inventory = await buildInventory(ctx, config, state, stats.snapshot()).catch(error => ({ ok: false, error: clip(error) }))
@@ -2470,4 +2793,18 @@ export const __test = {
   rootHint,
   describeSourceInfo,
   sourceInfoForArchive,
+  STATE_VERSION,
+  DEFAULT_CATEGORY_NAMES,
+  seedCategories,
+  cleanCategoryName,
+  actionCategoryCreate,
+  actionCategoryRename,
+  actionCategoryDelete,
+  actionCategoryAssign,
+  actionCategoryAuto,
+  parseClassification,
+  buildClassificationInput,
+  streamClassification,
+  describeAi,
+  assignmentFor,
 }

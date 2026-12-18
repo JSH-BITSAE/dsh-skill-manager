@@ -1,6 +1,6 @@
 {
   "name": "@JSH-BITSAE/dsh-skill-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "技能管理：列出本机全部技能（来源、时间、描述），按功能分类分组展示，支持归档（保留源文件、从技能目录移除）、已归档窗口内的恢复与彻底删除，并统计每个技能被加载使用的次数。",
   "type": "module",
   "icon": "icon.svg",
@@ -41,7 +41,7 @@
   },
   "dsh": {
     "engines": {
-      "dsh": ">=0.2.2-rc.3"
+      "dsh": ">=0.3.0-0"
     },
     "bundle": {
       "patch": "./cordis.patch.yml"

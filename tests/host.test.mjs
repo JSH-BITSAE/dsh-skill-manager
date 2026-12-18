@@ -54,6 +54,17 @@ const {
   rootHint,
   describeSourceInfo,
   sourceInfoForArchive,
+  STATE_VERSION,
+  seedCategories,
+  cleanCategoryName,
+  actionCategoryCreate,
+  actionCategoryRename,
+  actionCategoryDelete,
+  actionCategoryAssign,
+  actionCategoryAuto,
+  parseClassification,
+  buildClassificationInput,
+  describeAi,
 } = __test
 
 /* ------------------------------------------------------------------------- */
@@ -582,6 +593,194 @@ test('source detail: a packaged preset skill is labeled by its package', async (
 })
 
 /* ------------------------------------------------------------------------- */
+/* editable categories + model-assisted reclassification                     */
+/* ------------------------------------------------------------------------- */
+
+test('categories: old state seeds editable categories, explicit empty list stays empty', () => {
+  assert.equal(STATE_VERSION, 3)
+  const legacy = normalizeState({ version: 2, roots: [], archive: [] })
+  assert.equal(legacy.categoriesSeeded, true)
+  assert.deepEqual(legacy.assignments, {})
+  assert.ok(legacy.categories.some(category => category.id === 'seed-compute' && category.name === '计算与仿真'))
+  assert.equal(legacy.categories.length, seedCategories().length)
+
+  const cleared = normalizeState({ version: 3, categories: [], assignments: {} })
+  assert.equal(cleared.categoriesSeeded, false)
+  assert.deepEqual(cleared.categories, [])
+
+  const restored = normalizeState({
+    version: 3,
+    categories: [{ id: 'c1', name: '课程作业', source: 'manual', createdAt: 10 }],
+    assignments: { alpha: 'c1', beta: 'missing' },
+  })
+  assert.deepEqual(restored.categories.map(c => c.name), ['课程作业'])
+  assert.deepEqual(restored.assignments, { alpha: 'c1' })
+  assert.equal(restored.categoriesSeeded, false)
+})
+
+test('categories: create, rename, delete and assign enforce validation', () => {
+  const state = normalizeState({
+    version: 3,
+    categories: [{ id: 'seed-compute', name: '计算与仿真', source: 'seed', createdAt: 1 }],
+    assignments: { alpha: 'seed-compute' },
+  })
+  const created = actionCategoryCreate(state, { name: '  课程作业  ' })
+  assert.equal(created.category.name, '课程作业')
+  assert.match(created.category.id, /^cat-/)
+  assert.equal(created.category.source, 'manual')
+  assert.throws(() => actionCategoryCreate(state, { name: '计算与仿真' }), /已经有名为/)
+  assert.throws(() => actionCategoryCreate(state, { name: '课程作业' }), /已经有名为/)
+  assert.throws(() => actionCategoryCreate(state, { name: '   ' }), /1–24/)
+  assert.throws(() => actionCategoryCreate(state, { name: 'x'.repeat(25) }), /1–24/)
+  assert.throws(() => actionCategoryCreate(state, { name: '未分类' }), /保留/)
+  assert.equal(cleanCategoryName('  a   b  '), 'a b')
+
+  const renamed = actionCategoryRename(state, { id: created.category.id, name: '作业与课程' })
+  assert.equal(renamed.category.name, '作业与课程')
+  assert.throws(() => actionCategoryRename(state, { id: 'missing', name: 'x' }), /不存在/)
+  assert.throws(() => actionCategoryRename(state, { id: created.category.id, name: '计算与仿真' }), /已经有名为/)
+
+  actionCategoryAssign(state, { name: 'beta', categoryId: created.category.id })
+  assert.equal(state.assignments.beta, created.category.id)
+  actionCategoryAssign(state, { name: 'alpha', categoryId: created.category.id })
+  assert.equal(state.assignments.alpha, created.category.id)
+  assert.throws(() => actionCategoryAssign(state, { name: 'alpha', categoryId: 'nope' }), /不存在/)
+  actionCategoryAssign(state, { name: 'beta', categoryId: '' })
+  assert.equal(state.assignments.beta, undefined)
+
+  const deleted = actionCategoryDelete(state, { id: created.category.id })
+  assert.equal(deleted.unassigned, 1)
+  assert.equal(state.assignments.alpha, undefined)
+  assert.equal(state.categories.some(category => category.id === created.category.id), false)
+  assert.throws(() => actionCategoryDelete(state, { id: created.category.id }), /不存在/)
+})
+
+test('categories: classification output is parsed strictly', () => {
+  const known = new Set(['alpha', 'beta', 'gamma'])
+  const fenced = '```json\n{"groups":[{"name":"计算类","skills":["alpha","ghost","alpha"]},{"name":"未分类","skills":["gamma"]},{"name":"整理类","skills":["beta"]},{"name":"空类","skills":["ghost"]}]}\n```'
+  assert.deepEqual(parseClassification(fenced, known), [
+    { name: '计算类', skills: ['alpha'] },
+    { name: '整理类', skills: ['beta'] },
+  ])
+  assert.throws(() => parseClassification('no json here', known), /没有返回可解析/)
+  assert.throws(() => parseClassification('{bad json}', known), /不是合法 JSON/)
+  assert.deepEqual(parseClassification('{"groups":[]}', known), [])
+
+  const input = buildClassificationInput([{ name: 'alpha', description: '数学  计算\n与推导' }])
+  assert.match(input, /- alpha: 数学 计算 与推导/)
+})
+
+test('categories: model reclassification replaces groups and reuses matching ids', async () => {
+  const calls = []
+  const ctx = {
+    get(service) {
+      if (service === 'llm') {
+        return {
+          stream(options) {
+            calls.push(options)
+            return (async function* () {
+              yield { type: 'text-delta', text: '```json\n{"groups":[{"name":"计算类","skills":["alpha"]},{"name":"整理类","skills":["beta","ghost"]},{"name":"未分类","skills":[]}]}' }
+              yield { type: 'finish', reason: { kind: 'completed' } }
+            })()
+          },
+        }
+      }
+      if (service === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'm1' }) }
+      return undefined
+    },
+    skills: {
+      snapshot: async () => ({
+        skills: [
+          { name: 'alpha', description: '数学计算', source: 'user-dsh', provider: 'filesystem', path: '/nope/a/SKILL.md', invocation: {} },
+          { name: 'beta', description: '文件整理', source: 'user-dsh', provider: 'filesystem', path: '/nope/b/SKILL.md', invocation: {} },
+          { name: 'gamma', description: '写作', source: 'user-dsh', provider: 'filesystem', path: '/nope/c/SKILL.md', invocation: {} },
+        ],
+        complete: true,
+      }),
+    },
+  }
+  const state = normalizeState({
+    version: 3,
+    categories: [
+      { id: 'old-calc', name: '计算类', source: 'manual', createdAt: 5 },
+      { id: 'old-other', name: '旧类', source: 'manual', createdAt: 6 },
+    ],
+    assignments: { alpha: 'old-other', gamma: 'old-other' },
+  })
+  const result = await actionCategoryAuto(ctx, normalizeConfig({}), state)
+  assert.equal(result.groups, 2)
+  assert.equal(result.assigned, 2)
+  assert.equal(result.model, 'fake/m1')
+  assert.equal(state.categories.length, 2)
+  assert.equal(state.categories[0].id, 'old-calc')
+  assert.equal(state.categories[0].source, 'auto')
+  assert.equal(state.categories[1].name, '整理类')
+  assert.equal(state.assignments.alpha, 'old-calc')
+  assert.equal(state.assignments.beta, state.categories[1].id)
+  assert.equal(state.assignments.gamma, undefined)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].provider, 'fake')
+  assert.equal(calls[0].model, 'm1')
+  assert.equal(calls[0].sessionId, undefined)
+  assert.match(calls[0].messages[0].content[0].text, /- alpha: 数学计算/)
+
+  assert.equal(describeAi(ctx).available, true)
+  assert.equal(describeAi(ctx).model, 'm1')
+  assert.equal(describeAi({ get: () => undefined }).available, false)
+})
+
+test('categories: model-assisted classification reports missing LLM or model', async () => {
+  const snapshotCtx = {
+    get: () => undefined,
+    skills: {
+      snapshot: async () => ({
+        skills: [{ name: 'alpha', description: 'x', source: 'user-dsh', provider: 'filesystem', path: '/nope/a/SKILL.md', invocation: {} }],
+        complete: true,
+      }),
+    },
+  }
+  const state = normalizeState({ version: 3, categories: [], assignments: {} })
+  await assert.rejects(() => actionCategoryAuto(snapshotCtx, normalizeConfig({}), state), /没有可用的模型服务/)
+
+  const noModelCtx = {
+    ...snapshotCtx,
+    get(service) {
+      if (service === 'llm') return { stream() {} }
+      if (service === 'agentDefaultModel') return { currentSelection: () => ({}) }
+      return undefined
+    },
+  }
+  await assert.rejects(() => actionCategoryAuto(noModelCtx, normalizeConfig({}), state), /还没有设置默认模型/)
+})
+
+test('categories: model output with no valid group is rejected', async () => {
+  const ctx = {
+    get(service) {
+      if (service === 'llm') {
+        return {
+          stream() {
+            return (async function* () {
+              yield { type: 'text-delta', text: '{"groups":[{"name":"空","skills":["ghost"]}]}' }
+            })()
+          },
+        }
+      }
+      if (service === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'fake', model: 'm1' }) }
+      return undefined
+    },
+    skills: {
+      snapshot: async () => ({
+        skills: [{ name: 'alpha', description: 'x', source: 'user-dsh', provider: 'filesystem', path: '/nope/a/SKILL.md', invocation: {} }],
+        complete: true,
+      }),
+    },
+  }
+  const state = normalizeState({ version: 3, categories: [{ id: 'keep', name: '保留', source: 'manual', createdAt: 1 }], assignments: { alpha: 'keep' } })
+  await assert.rejects(() => actionCategoryAuto(ctx, normalizeConfig({}), state), /没有给出有效的分类/)
+  assert.deepEqual(state.assignments, { alpha: 'keep' })
+})
+
+/* ------------------------------------------------------------------------- */
 /* real archive → restore → delete flow                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -853,6 +1052,33 @@ test('the host routes serve catalog, statistics and refresh end to end', async (
   assert.equal(alpha.sourceInfo.kind, 'user')
   assert.equal(alpha.sourceInfo.root, skillRoot)
   assert.equal(alpha.sourceInfo.hint, basename(skillRoot))
+  // Pre-v3 state seeds editable categories once and assigns by the old rules.
+  assert.ok(Array.isArray(body.categories))
+  assert.ok(body.categories.some(category => category.id === 'seed-study' && category.name === '解题与课程'))
+  assert.equal(alpha.categoryId, 'seed-study')
+  assert.equal(body.ai.available, false)
+
+  const postAction = async (payload) => (await action(new Request('http://localhost/api/skill-manager/action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  }))).json()
+
+  const created = await postAction({ action: 'category.create', name: '我的自定义类' })
+  assert.equal(created.ok, true)
+  const customId = created.result.category.id
+  assert.ok(created.inventory.categories.some(category => category.id === customId && category.name === '我的自定义类'))
+  const assigned = await postAction({ action: 'category.assign', name: 'alpha', categoryId: customId })
+  assert.equal(assigned.ok, true)
+  assert.equal(assigned.inventory.skills.find(skill => skill.name === 'alpha').categoryId, customId)
+  const renamed = await postAction({ action: 'category.rename', id: customId, name: '改名后的类' })
+  assert.equal(renamed.result.category.name, '改名后的类')
+  const removed = await postAction({ action: 'category.delete', id: customId })
+  assert.equal(removed.result.unassigned, 1)
+  assert.equal(removed.inventory.skills.find(skill => skill.name === 'alpha').categoryId, '')
+  const noLlm = await postAction({ action: 'category.auto' })
+  assert.equal(noLlm.ok, false)
+  assert.equal(noLlm.code, 'NO_LLM')
 
   const refreshResponse = await action(new Request('http://localhost/api/skill-manager/action', {
     method: 'POST',

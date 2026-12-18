@@ -121,6 +121,7 @@ window.__ModuleLoader__.load({
       'cat.system': '系统与插件',
       'cat.files': '文件与整理',
       'cat.other': '其他',
+      'cat.unclassified': '未分类',
       'group.hint': '可归档 {n} 个',
       'group.count': '{n} 个',
       'badge.userOnly': '仅用户可调用',
@@ -143,6 +144,28 @@ window.__ModuleLoader__.load({
       'action.delete': '彻底删除',
       'action.close': '关闭',
       'action.cancel': '取消',
+      'action.categories': '管理类别',
+      'action.autoClassify': '智能分类',
+      'action.classifying': '分类中…',
+      'action.save': '保存',
+      'action.remove': '删除',
+      'action.confirmRemove': '确认删除',
+      'categories.title': '管理类别',
+      'categories.newPlaceholder': '新类别名称（1–24 个字符）',
+      'categories.newButton': '新建类别',
+      'categories.count': '{n} 个技能',
+      'categories.empty': '还没有类别。新建一个，或点「智能分类」让模型生成。',
+      'categories.deleteHint': '其中的 {n} 个技能会回到「未分类」',
+      'dialog.auto.title': '智能分类',
+      'dialog.auto.body': '将调用默认模型 {model}，为 {n} 个技能重新分组，并覆盖现有的 {m} 个类别和手动归类。',
+      'dialog.auto.noModel': '还没有可用的默认模型，无法智能分类。',
+      'dialog.auto.confirm': '开始分类',
+      'dialog.auto.busy': '模型正在分类…',
+      'notice.category.created': '已新建类别「{name}」',
+      'notice.category.renamed': '已重命名为「{name}」',
+      'notice.category.deleted': '已删除类别「{name}」',
+      'notice.assigned': '已把「{name}」移到「{category}」',
+      'notice.autoDone': '已重新分类：{groups} 个类别，{assigned} 个技能',
       'dialog.detail.title': '技能详情',
       'dialog.detail.description': '描述',
       'dialog.detail.whenToUse': '何时使用',
@@ -318,6 +341,7 @@ window.__ModuleLoader__.load({
       'cat.system': 'System & plugins',
       'cat.files': 'Files & organization',
       'cat.other': 'Other',
+      'cat.unclassified': 'Uncategorized',
       'group.hint': '{n} archivable',
       'group.count': '{n}',
       'badge.userOnly': 'User only',
@@ -340,6 +364,28 @@ window.__ModuleLoader__.load({
       'action.delete': 'Delete permanently',
       'action.close': 'Close',
       'action.cancel': 'Cancel',
+      'action.categories': 'Manage categories',
+      'action.autoClassify': 'Smart classify',
+      'action.classifying': 'Classifying…',
+      'action.save': 'Save',
+      'action.remove': 'Remove',
+      'action.confirmRemove': 'Confirm removal',
+      'categories.title': 'Manage categories',
+      'categories.newPlaceholder': 'New category name (1–24 characters)',
+      'categories.newButton': 'Add category',
+      'categories.count': '{n} skills',
+      'categories.empty': 'No categories yet. Create one, or use Smart classify.',
+      'categories.deleteHint': 'Its {n} skills move to Uncategorized',
+      'dialog.auto.title': 'Smart classification',
+      'dialog.auto.body': 'Uses the default model {model} to regroup {n} skills, replacing the current {m} categories and manual assignments.',
+      'dialog.auto.noModel': 'No default model is available; smart classification cannot run.',
+      'dialog.auto.confirm': 'Start',
+      'dialog.auto.busy': 'The model is classifying…',
+      'notice.category.created': 'Created category “{name}”',
+      'notice.category.renamed': 'Renamed to “{name}”',
+      'notice.category.deleted': 'Removed category “{name}”',
+      'notice.assigned': 'Moved “{name}” to “{category}”',
+      'notice.autoDone': 'Regrouped into {groups} categories ({assigned} skills)',
       'dialog.detail.title': 'Skill details',
       'dialog.detail.description': 'Description',
       'dialog.detail.whenToUse': 'When to use',
@@ -521,6 +567,20 @@ window.__ModuleLoader__.load({
       const key = `cat.${category}`
       const text = t(key)
       return text === key ? t('cat.other') : text
+    }
+
+    /** Display name of a skill's assigned category ('' means unclassified). */
+    function categoryNameFor(item, categories, t) {
+      const id = item?.categoryId ?? ''
+      if (id === '') return t('cat.unclassified')
+      const found = Array.isArray(categories) ? categories.find(category => category.id === id) : undefined
+      return found === undefined ? t('cat.unclassified') : found.name
+    }
+
+    function categoryIdFor(item, categories) {
+      const id = item?.categoryId ?? ''
+      if (id === '') return ''
+      return categories.some(category => category.id === id) ? id : ''
     }
 
     /* --------------------------------------------------------------------- */
@@ -906,15 +966,15 @@ window.__ModuleLoader__.load({
     /* confirm dialog                                                        */
     /* --------------------------------------------------------------------- */
 
-    function ConfirmDialog({ title, body, detail, confirmLabel, danger, busy, error, t, onClose, onConfirm }) {
+    function ConfirmDialog({ title, body, detail, confirmLabel, confirmDisabled, danger, busy, error, busyLabel, t, onClose, onConfirm }) {
       const footer = [
         h(Button, { key: 'cancel', onClick: onClose, disabled: busy, autofocus: true }, t('action.cancel')),
         h(Button, {
           key: 'confirm',
           variant: danger === true ? 'danger' : 'primary',
-          disabled: busy,
+          disabled: busy || confirmDisabled === true,
           onClick: onConfirm,
-        }, busy ? t('dialog.busy') : confirmLabel),
+        }, busy ? (busyLabel ?? t('dialog.busy')) : confirmLabel),
       ]
       return h(Modal, { title, onClose, danger: danger === true, footer, closeLabel: t('action.close'), dismissible: !busy },
         h(ErrorNote, { text: error }),
@@ -962,8 +1022,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: `skm-row${archived === true ? ' skm-row-archived' : ''}` }, main, actions)
     }
 
-    function CategoryGroup({ category, items, collapsed, onToggle, t, busy, onView, onArchive }) {
-      return h('section', { className: 'skm-group', 'data-skm-group': category },
+    function CategoryGroup({ groupKey, name, items, collapsed, onToggle, t, busy, onView, onArchive }) {
+      return h('section', { className: 'skm-group', 'data-skm-group': groupKey },
         h('button', {
           type: 'button',
           className: 'skm-group-head',
@@ -972,7 +1032,7 @@ window.__ModuleLoader__.load({
         },
         h('span', { className: `skm-caret${collapsed ? '' : ' skm-caret-open'}`, 'aria-hidden': 'true' }),
         h('span', { className: 'skm-group-title' },
-          h('span', { className: 'skm-group-name' }, categoryLabel(t, category)),
+          h('span', { className: 'skm-group-name' }, name),
         ),
         h('span', { className: 'skm-group-count' }, t('group.count', { n: items.length })),
         ),
@@ -1335,7 +1395,7 @@ window.__ModuleLoader__.load({
       return h(HistoryView, { state, t })
     }
 
-    function SkillDetailDialog({ item, archived, t, busy, onClose, onArchive, onRestore, onDelete }) {
+    function SkillDetailDialog({ item, archived, t, busy, categories = [], error, onClose, onArchive, onRestore, onDelete, onAssign = () => {} }) {
       const usage = usageOf(item)
       const source = sourceDescriptor(t, item)
       const entries = [
@@ -1343,7 +1403,6 @@ window.__ModuleLoader__.load({
           label: t('meta.source'),
           value: source.hint === '' ? source.label : `${source.label} · ${source.hint}`,
         },
-        { label: t('meta.category'), value: categoryLabel(t, item.category) },
         { label: t('meta.kind'), value: t(`meta.kind.${item.kind ?? 'virtual'}`) },
       ]
       if (source.root !== '') entries.push({ label: t('meta.sourceRoot'), value: source.root, mono: true })
@@ -1395,6 +1454,20 @@ window.__ModuleLoader__.load({
             ? h('span', { className: 'skm-badge' }, usageBadgeText(t, usage))
             : null,
         ),
+        h('label', { className: 'skm-cat-field' },
+          h('span', { className: 'skm-label' }, t('meta.category')),
+          h('select', {
+            className: 'skm-select skm-cat-select',
+            value: categoryIdFor(item, categories),
+            disabled: busy,
+            'aria-label': t('meta.category'),
+            onChange: event => onAssign(item, event.target.value),
+          },
+          h('option', { value: '' }, t('cat.unclassified')),
+          categories.map(category => h('option', { key: category.id, value: category.id }, category.name)),
+          ),
+        ),
+        h(ErrorNote, { text: error }),
         item.description === '' || item.description === undefined
           ? null
           : h('div', { className: 'skm-field' },
@@ -1413,6 +1486,106 @@ window.__ModuleLoader__.load({
         archived === true && item.missing === true
           ? h(Banner, { tone: 'warn' }, t('archived.missing'))
           : null,
+      )
+    }
+
+    /**
+     * Category management: create, rename, delete. Deleting only unassigns
+     * skills (they fall back to "Uncategorized"), so it is confirmed inline.
+     */
+    function CategoryManagerDialog({ categories, counts, t, busy, error, onClose, onCreate, onRename, onDelete }) {
+      const [drafts, setDrafts] = useState(() => Object.fromEntries(categories.map(category => [category.id, category.name])))
+      const [fresh, setFresh] = useState('')
+      const [confirming, setConfirming] = useState(null)
+      const signature = categories.map(category => `${category.id}\u001f${category.name}`).join('\u001e')
+      useEffect(() => {
+        setDrafts(Object.fromEntries(categories.map(category => [category.id, category.name])))
+      }, [signature])
+      useEffect(() => {
+        if (confirming !== null && !categories.some(category => category.id === confirming)) setConfirming(null)
+      }, [categories, confirming])
+      const submitCreate = () => {
+        const name = fresh.trim()
+        if (name === '' || busy) return
+        Promise.resolve(onCreate(name)).then((ok) => { if (ok) setFresh('') }, () => {})
+      }
+      const rows = categories.map((category) => {
+        const count = counts[category.id] ?? 0
+        const draft = drafts[category.id] ?? category.name
+        const changed = draft.trim() !== '' && draft.trim() !== category.name
+        const isConfirming = confirming === category.id
+        const submitRename = () => {
+          if (changed && !busy) Promise.resolve(onRename(category.id, draft.trim())).catch(() => {})
+        }
+        return h('div', { key: category.id, className: 'skm-cat-row', 'data-skm-category': category.id },
+          h('div', { className: 'skm-cat-main' },
+            h('input', {
+              type: 'text',
+              className: 'skm-input skm-cat-input',
+              value: draft,
+              maxLength: 24,
+              disabled: busy || isConfirming,
+              'aria-label': t('meta.category'),
+              onChange: event => setDrafts(previous => ({ ...previous, [category.id]: event.target.value })),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  submitRename()
+                }
+              },
+            }),
+            h('span', { className: 'skm-cat-count' }, t('categories.count', { n: count })),
+          ),
+          h('div', { className: 'skm-cat-actions' },
+            changed ? h(Button, { key: 'save', disabled: busy, onClick: submitRename }, t('action.save')) : null,
+            !isConfirming
+              ? h(LinkButton, { key: 'remove', danger: true, disabled: busy, onClick: () => setConfirming(category.id) }, t('action.remove'))
+              : [
+                  h('span', { key: 'hint', className: 'skm-cat-hint' }, t('categories.deleteHint', { n: count })),
+                  h(Button, {
+                    key: 'confirm',
+                    variant: 'danger',
+                    disabled: busy,
+                    onClick: () => {
+                      setConfirming(null)
+                      Promise.resolve(onDelete(category.id, category.name)).catch(() => {})
+                    },
+                  }, t('action.confirmRemove')),
+                  h(Button, { key: 'cancel', disabled: busy, onClick: () => setConfirming(null) }, t('action.cancel')),
+                ],
+          ),
+        )
+      })
+      return h(Modal, {
+        title: t('categories.title'),
+        onClose,
+        footer: [h(Button, { key: 'close', onClick: onClose, disabled: busy, autofocus: true }, t('action.close'))],
+        closeLabel: t('action.close'),
+        dismissible: !busy,
+      },
+        h(ErrorNote, { text: error }),
+        h('div', { className: 'skm-cat-new' },
+          h('input', {
+            type: 'text',
+            className: 'skm-input',
+            value: fresh,
+            maxLength: 24,
+            placeholder: t('categories.newPlaceholder'),
+            'aria-label': t('categories.newPlaceholder'),
+            disabled: busy,
+            onChange: event => setFresh(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                submitCreate()
+              }
+            },
+          }),
+          h(Button, { variant: 'primary', disabled: busy || fresh.trim() === '', onClick: submitCreate }, t('categories.newButton')),
+        ),
+        categories.length === 0
+          ? h('p', { className: 'skm-stats-empty' }, t('categories.empty'))
+          : h('div', { className: 'skm-cat-list' }, rows),
       )
     }
 
@@ -1466,19 +1639,38 @@ window.__ModuleLoader__.load({
 
       const skills = data?.skills ?? []
       const archived = data?.archived ?? []
+      const categories = data?.categories ?? []
+      const ai = data?.ai ?? { available: false, provider: '', model: '' }
       const source = view === 'archived' ? archived : skills
+
+      useEffect(() => {
+        if (category === 'all' || category === '') return
+        if (!categories.some(item => item.id === category)) setCategory('all')
+      }, [categories, category])
+
+      const activeCategoryCounts = useMemo(() => {
+        const counts = {}
+        for (const item of skills) {
+          const id = categoryIdFor(item, categories)
+          counts[id] = (counts[id] ?? 0) + 1
+        }
+        return counts
+      }, [skills, categories])
 
       const categoryCounts = useMemo(() => {
         const counts = {}
-        for (const item of source) counts[item.category] = (counts[item.category] ?? 0) + 1
+        for (const item of source) {
+          const id = categoryIdFor(item, categories)
+          counts[id] = (counts[id] ?? 0) + 1
+        }
         return counts
-      }, [source])
+      }, [source, categories])
 
       const needle = query.trim().toLowerCase()
 
       const visible = useMemo(() => {
         const list = source.filter((item) => {
-          if (category !== 'all' && item.category !== category) return false
+          if (category !== 'all' && categoryIdFor(item, categories) !== category) return false
           if (needle === '') return true
           const descriptor = sourceDescriptor(t, item)
           const haystack = [
@@ -1489,7 +1681,7 @@ window.__ModuleLoader__.load({
             descriptor.hint,
             descriptor.root,
             descriptor.packageName,
-            categoryLabel(t, item.category),
+            categoryNameFor(item, categories, t),
             item.path,
             item.root,
           ].join('\n').toLowerCase()
@@ -1503,20 +1695,26 @@ window.__ModuleLoader__.load({
             || left.name.localeCompare(right.name))
         } else list.sort((left, right) => left.name.localeCompare(right.name))
         return list
-      }, [source, category, needle, sort, t])
+      }, [source, category, needle, sort, t, categories])
 
       const groups = useMemo(() => {
         const byCategory = new Map()
         for (const item of visible) {
-          const key = CATEGORY_ORDER.includes(item.category) ? item.category : 'other'
+          const key = categoryIdFor(item, categories)
           if (!byCategory.has(key)) byCategory.set(key, [])
           byCategory.get(key).push(item)
         }
-        return CATEGORY_ORDER.filter(key => byCategory.has(key)).map(key => ({ category: key, items: byCategory.get(key) }))
-      }, [visible])
+        const result = []
+        for (const item of categories) {
+          if (byCategory.has(item.id)) result.push({ id: item.id, name: item.name, items: byCategory.get(item.id) })
+        }
+        if (byCategory.has('')) result.push({ id: '', name: t('cat.unclassified'), items: byCategory.get('') })
+        return result
+      }, [visible, categories, t])
 
       useEffect(() => {
         if (dialog === null) return
+        if (dialog.kind === 'categories' || dialog.kind === 'auto') return
         const item = dialog.item
         if (item === undefined) {
           setDialog(null)
@@ -1623,6 +1821,74 @@ window.__ModuleLoader__.load({
         }
       }, [load])
 
+      const runCategoryAction = useCallback(async (pendingKey, payload, successKey, params) => {
+        setPending(pendingKey)
+        setDialogError(null)
+        setActionError(null)
+        try {
+          const body = await postAction(payload)
+          if (body?.inventory !== undefined && body.inventory !== null) store.applyInventory(body.inventory)
+          else void load(true).catch(() => {})
+          if (successKey !== undefined) setNotice({ text: t(successKey, params), at: Date.now() })
+          return true
+        } catch (error) {
+          setDialogError(error instanceof Error ? error.message : String(error))
+          return false
+        } finally {
+          setPending(null)
+        }
+      }, [load, t])
+
+      const createCategory = useCallback((name) => runCategoryAction(`cat-create:${name}`, { action: 'category.create', name }, 'notice.category.created', { name: name.trim() }), [runCategoryAction])
+      const renameCategory = useCallback((id, name) => runCategoryAction(`cat-rename:${id}`, { action: 'category.rename', id, name }, 'notice.category.renamed', { name: name.trim() }), [runCategoryAction])
+      const deleteCategory = useCallback((id, name) => runCategoryAction(`cat-delete:${id}`, { action: 'category.delete', id }, 'notice.category.deleted', { name }), [runCategoryAction])
+
+      const assignSkill = useCallback(async (item, categoryId) => {
+        setPending(`assign:${item.name}`)
+        setDialogError(null)
+        setActionError(null)
+        try {
+          const body = await postAction({ action: 'category.assign', name: item.name, categoryId })
+          if (body?.inventory !== undefined && body.inventory !== null) {
+            store.applyInventory(body.inventory)
+            const fresh = body.inventory.skills.find(skill => skill.name === item.name)
+              ?? body.inventory.archived.find(record => record.name === item.name)
+            if (fresh !== undefined) {
+              setDialog(previous => (previous !== null && previous.kind === 'detail' ? { kind: 'detail', item: fresh } : previous))
+            }
+            const target = categoryId === ''
+              ? t('cat.unclassified')
+              : ((body.inventory.categories ?? []).find(category => category.id === categoryId)?.name ?? t('cat.unclassified'))
+            setNotice({ text: t('notice.assigned', { name: item.name, category: target }), at: Date.now() })
+          } else {
+            void load(true).catch(() => {})
+          }
+        } catch (error) {
+          setDialogError(error instanceof Error ? error.message : String(error))
+        } finally {
+          setPending(null)
+        }
+      }, [load, t])
+
+      const runAutoClassify = useCallback(async () => {
+        setPending('auto')
+        setDialogError(null)
+        setActionError(null)
+        try {
+          const body = await postAction({ action: 'category.auto' })
+          if (body?.inventory !== undefined && body.inventory !== null) store.applyInventory(body.inventory)
+          else void load(true).catch(() => {})
+          setDialog(null)
+          setCategory('all')
+          const result = body?.result ?? {}
+          setNotice({ text: t('notice.autoDone', { groups: result.groups ?? 0, assigned: result.assigned ?? 0 }), at: Date.now() })
+        } catch (error) {
+          setDialogError(error instanceof Error ? error.message : String(error))
+        } finally {
+          setPending(null)
+        }
+      }, [load, t])
+
       const toggleGroup = useCallback((key) => {
         setCollapsed(previous => ({ ...previous, [key]: previous[key] !== true }))
       }, [])
@@ -1655,6 +1921,16 @@ window.__ModuleLoader__.load({
           h('h1', { className: 'skm-title' }, t('page.title')),
         ),
         h('div', { className: 'skm-header-actions' },
+          h(Button, {
+            onClick: () => openDialog({ kind: 'categories' }),
+            disabled: busy,
+            title: t('action.categories'),
+          }, t('action.categories')),
+          h(Button, {
+            onClick: () => openDialog({ kind: 'auto' }),
+            disabled: busy || ai.available !== true,
+            title: ai.available === true ? `${t('action.autoClassify')} · ${ai.model}` : t('dialog.auto.noModel'),
+          }, pending === 'auto' ? t('action.classifying') : t('action.autoClassify')),
           h(Button, {
             onClick: () => { void load(true, true).catch(() => {}) },
             disabled: loading,
@@ -1744,7 +2020,8 @@ window.__ModuleLoader__.load({
         onClick: () => setCategory('all'),
       }, t('filter.all'), h('span', { className: 'skm-filter-count' }, String(source.length)))]
 
-      for (const key of CATEGORY_ORDER) {
+      for (const entry of categories) {
+        const key = entry.id
         const count = categoryCounts[key] ?? 0
         if (count === 0) continue
         filterChips.push(h('button', {
@@ -1752,7 +2029,18 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: `skm-filter${category === key ? ' skm-filter-active' : ''}`,
           onClick: () => setCategory(previous => previous === key ? 'all' : key),
-        }, categoryLabel(t, key), h('span', { className: 'skm-filter-count' }, String(count))))
+          'data-skm-filter': key,
+        }, entry.name, h('span', { className: 'skm-filter-count' }, String(count))))
+      }
+      const unclassifiedCount = categoryCounts[''] ?? 0
+      if (unclassifiedCount > 0) {
+        filterChips.push(h('button', {
+          key: '__unclassified__',
+          type: 'button',
+          className: `skm-filter${category === '' ? ' skm-filter-active' : ''}`,
+          onClick: () => setCategory(previous => previous === '' ? 'all' : ''),
+          'data-skm-filter': '',
+        }, t('cat.unclassified'), h('span', { className: 'skm-filter-count' }, String(unclassifiedCount))))
       }
 
       const filters = view === 'stats'
@@ -1833,11 +2121,12 @@ window.__ModuleLoader__.load({
         })))
       } else {
         body = h('div', { className: 'skm-list', onKeyDown: onListKeyDown }, groups.map(group => h(CategoryGroup, {
-          key: group.category,
-          category: group.category,
+          key: group.id === '' ? '__unclassified__' : group.id,
+          groupKey: group.id === '' ? '__unclassified__' : group.id,
+          name: group.name,
           items: group.items,
-          collapsed: collapsed[group.category] === true,
-          onToggle: () => toggleGroup(group.category),
+          collapsed: collapsed[group.id === '' ? '__unclassified__' : group.id] === true,
+          onToggle: () => toggleGroup(group.id === '' ? '__unclassified__' : group.id),
           t,
           busy,
           onView: item => openDialog({ kind: 'detail', item }),
@@ -1864,7 +2153,39 @@ window.__ModuleLoader__.load({
       /* ---- dialogs ------------------------------------------------------ */
 
       let dialogNode = null
-      if (dialog !== null && dialog.item !== undefined) {
+      if (dialog !== null && dialog.kind === 'categories') {
+        dialogNode = h(CategoryManagerDialog, {
+          key: 'categories',
+          categories,
+          counts: activeCategoryCounts,
+          t,
+          busy,
+          error: dialogError,
+          onClose: closeDialog,
+          onCreate: createCategory,
+          onRename: renameCategory,
+          onDelete: deleteCategory,
+        })
+      } else if (dialog !== null && dialog.kind === 'auto') {
+        const modelName = ai.provider !== '' && ai.model !== '' ? `${ai.provider}/${ai.model}` : '—'
+        dialogNode = h(ConfirmDialog, {
+          key: 'auto',
+          title: t('dialog.auto.title'),
+          body: ai.available === true
+            ? t('dialog.auto.body', { model: modelName, n: skills.length, m: categories.length })
+            : t('dialog.auto.noModel'),
+          detail: null,
+          confirmLabel: t('dialog.auto.confirm'),
+          confirmDisabled: ai.available !== true,
+          danger: false,
+          busy,
+          busyLabel: t('dialog.auto.busy'),
+          error: dialogError,
+          t,
+          onClose: closeDialog,
+          onConfirm: () => { void runAutoClassify() },
+        })
+      } else if (dialog !== null && dialog.item !== undefined) {
         if (dialog.kind === 'detail') {
           dialogNode = h(SkillDetailDialog, {
             key: `detail:${dialog.item.name}:${dialog.item.archivePath ?? ''}`,
@@ -1873,10 +2194,13 @@ window.__ModuleLoader__.load({
               && archived.some(record => record.archivePath === dialog.item.archivePath),
             t,
             busy,
+            categories,
+            error: dialogError,
             onClose: closeDialog,
             onArchive: requestArchive,
             onRestore: restore,
             onDelete: requestDelete,
+            onAssign: assignSkill,
           })
         } else if (dialog.kind === 'archive') {
           const archiveRoot = dialog.item.archiveRoot !== undefined && dialog.item.archiveRoot !== ''
@@ -2233,6 +2557,22 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
 .skm-modal .skm-path-value{font-size:12.5px}
 .skm-modal .skm-stats-empty{font-size:13px;color:var(--dsw-alias-label-secondary,#57606a)}
 .skm-modal .skm-field{gap:6px}
+/* editable categories */
+.skm-cat-field{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.skm-modal .skm-cat-field .skm-label{flex:none;font-size:13.5px;color:var(--dsw-alias-label-secondary,#57606a)}
+.skm-cat-select{min-width:200px;max-width:100%}
+.skm-modal .skm-select{height:36px;font-size:14px;padding:0 10px;border-radius:8px;max-width:100%}
+.skm-modal .skm-input{height:36px;font-size:14px}
+.skm-cat-new{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.skm-cat-new .skm-input{flex:1 1 200px;min-width:0}
+.skm-cat-list{display:flex;flex-direction:column}
+.skm-cat-row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e1e5ea);flex-wrap:wrap}
+.skm-cat-row:last-child{border-bottom:0}
+.skm-cat-main{flex:1 1 220px;display:flex;align-items:center;gap:10px;min-width:0}
+.skm-cat-input{flex:1;min-width:0}
+.skm-cat-count{flex:none;font-size:13px;color:var(--dsw-alias-label-tertiary,#8c959f);white-space:nowrap}
+.skm-cat-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none}
+.skm-cat-hint{font-size:13px;color:var(--dsw-alias-label-secondary,#57606a)}
 @keyframes skm-fade{from{opacity:0}to{opacity:1}}
 @keyframes skm-rise{from{opacity:0;transform:translateY(6px) scale(.99)}to{opacity:1;transform:none}}
 @media (max-width:760px){
@@ -2341,6 +2681,7 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         CategoryGroup,
         SkillDetailDialog,
         ConfirmDeleteDialog,
+        CategoryManagerDialog,
         StatsPanel,
         UsageBlock,
         HistoryView,
