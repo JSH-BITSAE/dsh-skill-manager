@@ -70,6 +70,9 @@ const {
   CategoryManagerDialog,
   SkillContentDialog,
   renderSkillMarkdown,
+  slashCommandFor,
+  groupSkillCandidates,
+  installSlashGrouping,
   SkillRow,
   CategoryGroup,
   StatsPanel,
@@ -290,7 +293,7 @@ function render(element) {
 test('the client bundle registers a module factory', () => {
   assert.equal(captured.id, '@JSH-BITSAE/dsh-skill-manager')
   assert.equal(typeof client.apply, 'function')
-  assert.deepEqual(client.inject, ['slots', 'locale', 'layout'])
+  assert.deepEqual(client.inject, ['slots', 'locale', 'layout', 'inputTriggers'])
 })
 
 test('skill names are rendered at the enlarged size and no subtitle is present', { skip }, () => {
@@ -902,4 +905,205 @@ test('full-text dialog opens in loading state with preview and edit modes', { sk
   const lastButton = before.lastIndexOf('<button')
   assert.match(before.slice(lastButton), /disabled/)
   assert.match(markup, />关闭</)
+})
+
+/* ------------------------------------------------------------------------- */
+/* "/" menu grouping by panel categories                                     */
+/* ------------------------------------------------------------------------- */
+
+test('slash candidates are regrouped by panel category order with section headings', () => {
+  const data = {
+    categories: [
+      { id: 'c1', name: '计算与仿真' },
+      { id: 'c2', name: '文档办公' },
+      { id: 'c3', name: '空类别' },
+    ],
+    skills: [
+      { name: 'alpha', categoryId: 'c2' },
+      { name: 'beta', categoryId: 'c1' },
+      { name: 'gamma', categoryId: 'missing' },
+      { name: 'delta', categoryId: 'c1' },
+      { name: 'epsilon' },
+    ],
+  }
+  const candidates = [
+    { name: 'alpha', description: 'A' },
+    { name: 'beta', description: 'B' },
+    { name: 'gamma', description: 'G' },
+    { name: 'delta', description: 'D' },
+    { name: 'epsilon', description: 'E' },
+    { name: 'unknown', description: 'U' },
+  ]
+  const result = groupSkillCandidates(candidates, data, t)
+  assert.deepEqual(result.map(item => [item.name, item.section]), [
+    ['beta', '计算与仿真'],
+    ['delta', '计算与仿真'],
+    ['alpha', '文档办公'],
+    ['gamma', '未分类'],
+    ['epsilon', '未分类'],
+    ['unknown', '未分类'],
+  ])
+  assert.deepEqual(result.map(item => item.description), ['B', 'D', 'A', 'G', 'E', 'U'])
+  // The input array and its items are not mutated.
+  assert.deepEqual(candidates.map(item => item.name), ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'unknown'])
+  assert.equal(candidates[0].section, undefined)
+  // Empty input passes through; a panel without categories yields one unclassified section.
+  assert.deepEqual(groupSkillCandidates([], data, t), [])
+  const noCategories = groupSkillCandidates([{ name: 'a' }, { name: 'b' }], { categories: [], skills: [] }, t)
+  assert.deepEqual(noCategories.map(item => item.section), ['未分类', '未分类'])
+  // Non-array data degrades to the original candidates.
+  const plain = groupSkillCandidates([{ name: 'alpha' }], null, t)
+  assert.deepEqual(plain, [{ name: 'alpha', section: '未分类' }])
+})
+
+test('slash grouping wraps the built-in skill source, late registrations and restores cleanly', async () => {
+  const annotate = async (items) => items.map((item, index) => ({ ...item, section: index === 0 ? 'A' : 'B' }))
+  const originalCandidates = async () => [{ name: 'alpha' }, { name: 'beta' }]
+  const skillSource = { trigger: '/', name: 'skill', order: 2, candidates: originalCandidates, onPick: () => ({}) }
+  const otherSource = { trigger: '/', name: 'commands', candidates: async () => [{ name: 'x' }] }
+  const service = {
+    live: { sources: [skillSource, otherSource] },
+    registerSource(src) {
+      this.live.sources.push(src)
+      return () => {
+        const at = this.live.sources.indexOf(src)
+        if (at >= 0) this.live.sources.splice(at, 1)
+      }
+    },
+  }
+  const calls = []
+  const dispose = installSlashGrouping(service, async (items, request, session) => {
+    calls.push({ request, session })
+    return annotate(items)
+  })
+  const signal = new AbortController().signal
+  const grouped = await skillSource.candidates({ sessionId: 's1' }, { query: '', signal })
+  assert.deepEqual(grouped.map(item => [item.name, item.section]), [['alpha', 'A'], ['beta', 'B']])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].session.sessionId, 's1')
+  assert.equal(calls[0].request.signal, signal)
+  assert.equal(skillSource.order, 2)
+  assert.deepEqual(skillSource.onPick(), {})
+  // Other sources are untouched.
+  assert.deepEqual(await otherSource.candidates({}, {}), [{ name: 'x' }])
+
+  // A skill source registered after installation is wrapped too.
+  const lateOriginal = async () => [{ name: 'gamma' }]
+  const lateSource = { trigger: '/', name: 'skill', candidates: lateOriginal }
+  const lateDispose = service.registerSource(lateSource)
+  assert.deepEqual((await lateSource.candidates({ sessionId: 's2' }, { query: '', signal })).map(item => [item.name, item.section]), [['gamma', 'A']])
+  // Non-skill late registrations stay untouched.
+  const otherLate = { trigger: '/', name: 'other', candidates: async () => [{ name: 'z' }] }
+  service.registerSource(otherLate)
+  assert.deepEqual(await otherLate.candidates({}, {}), [{ name: 'z' }])
+  // Registering a trigger with a non-function candidates does not throw.
+  service.registerSource({ trigger: '/', name: 'weird' })
+
+  // A second installation must not double-wrap the existing source.
+  const disposeSecond = installSlashGrouping(service, async (items) => items.map(item => ({ ...item, section: 'WRONG' })))
+  assert.deepEqual((await skillSource.candidates({}, {})).map(item => item.section), ['A', 'B'])
+  disposeSecond()
+  dispose()
+  assert.equal(skillSource.candidates, originalCandidates)
+  assert.equal(lateSource.candidates, lateOriginal)
+  lateDispose()
+  assert.equal(service.live.sources.includes(lateSource), false)
+  assert.equal(service.live.sources.includes(skillSource), true)
+})
+
+test('slash grouping falls back to the original candidates when annotating fails', async () => {
+  const original = async () => [{ name: 'delta' }]
+  const source = { trigger: '/', name: 'skill', candidates: original }
+  const service = { live: { sources: [source] }, registerSource() {} }
+  const dispose = installSlashGrouping(service, async () => { throw new Error('boom') })
+  assert.deepEqual(await source.candidates({}, {}), [{ name: 'delta' }])
+  const disposeNonArray = installSlashGrouping({ live: { sources: [{ trigger: '/', name: 'skill', candidates: original }] } }, async () => 'nope')
+  assert.deepEqual(await source.candidates({}, {}), [{ name: 'delta' }])
+  disposeNonArray()
+  dispose()
+  assert.equal(source.candidates, original)
+})
+
+test('slash grouping tolerates missing services and preserves handler fallbacks', () => {
+  assert.equal(typeof installSlashGrouping(null, async x => x), 'function')
+  const dispose = installSlashGrouping(null, async x => x)
+  assert.equal(typeof dispose, 'function')
+  dispose()
+})
+
+/* ------------------------------------------------------------------------- */
+/* copy command button                                                       */
+/* ------------------------------------------------------------------------- */
+
+test('slash command payload keeps exactly one space before and after /name', () => {
+  assert.equal(slashCommandFor('abaqus-compute'), ' /abaqus-compute ')
+  const value = slashCommandFor('abaqus-compute')
+  assert.equal(value.length, 'abaqus-compute'.length + 3)
+  assert.equal(value[0], ' ')
+  assert.equal(value[value.length - 1], ' ')
+  assert.equal(value.slice(1, -1), '/abaqus-compute')
+  assert.equal(value.indexOf('/'), 1)
+  assert.equal(value.lastIndexOf(' '), value.length - 1)
+  assert.equal(slashCommandFor('dsh-doc'), ' /dsh-doc ')
+  assert.deepEqual(dictionaries.zh['action.copyCommand'], '复制指令')
+  assert.equal(dictionaries.zh['action.copied'], '已复制')
+  assert.equal(typeof dictionaries.en['action.copyCommand'], 'string')
+})
+
+function renderRow(data, overrides) {
+  return render(runtime.React.createElement(SkillRow, {
+    skill: data.skills[0],
+    t,
+    busy: false,
+    archived: false,
+    onView: () => {},
+    onArchive: () => {},
+    onRestore: () => {},
+    onDelete: () => {},
+    ...overrides,
+  }))
+}
+
+test('active skill row offers 复制指令 before 归档 and carries the spaced command', { skip }, () => {
+  const data = inventory()
+  const markup = renderRow(data)
+  const copy = markup.indexOf('data-skm-copy="abaqus-compute"')
+  const copyLabel = markup.indexOf('>复制指令<')
+  const archive = markup.indexOf('>归档<')
+  assert.ok(copy >= 0 && copyLabel >= 0 && archive >= 0)
+  assert.ok(copy < archive && copyLabel < archive, 'copy command sits left of archive')
+  assert.match(markup, /title=" \/abaqus-compute "/)
+  assert.match(markup, /<button[^>]*data-skm-copy="abaqus-compute"[^>]*>复制指令<\/button>/)
+  assert.match(markup, /skm-copy-btn/)
+})
+
+test('copy command is shown for readonly and user-only skills, hidden when unusable', { skip }, () => {
+  const data = inventory()
+  // Read-only skill (archivable false, still user-invocable): copy before the readonly badge.
+  const readOnly = renderRow(data, { skill: { ...data.skills[0], archivable: false } })
+  assert.match(readOnly, /<button[^>]*data-skm-copy="abaqus-compute"[^>]*>复制指令<\/button>/)
+  assert.ok(readOnly.indexOf('data-skm-copy=') < readOnly.indexOf('skm-readonly'))
+  // User-only skill: still invocable via /name.
+  const userOnly = renderRow(data, { skill: { ...data.skills[0], invocation: { model: false, user: true } } })
+  assert.match(userOnly, /data-skm-copy="abaqus-compute"/)
+  assert.match(userOnly, /仅用户可调用/)
+  // Model-only skill: /name is not a user invocation, so no copy command.
+  const modelOnly = renderRow(data, { skill: { ...data.skills[0], invocation: { model: true, user: false } } })
+  assert.doesNotMatch(modelOnly, /data-skm-copy=/)
+  assert.doesNotMatch(modelOnly, /复制指令/)
+  // Archived skill: not invocable from the catalog, restore/delete only.
+  const archived = renderRow(data, { skill: { ...data.archived[0] }, archived: true })
+  assert.doesNotMatch(archived, /data-skm-copy=/)
+  assert.doesNotMatch(archived, /复制指令/)
+  assert.match(archived, />恢复</)
+  assert.match(archived, />彻底删除</)
+})
+
+test('row archive action carries the orange warning colour class', { skip }, () => {
+  const markup = renderRow(inventory())
+  assert.match(markup, /<button[^>]*class="skm-link-btn skm-archive-action"[^>]*>归档<\/button>/)
+  assert.match(CSS, /\.skm-archive-action\{color:var\(--dsw-alias-state-warn-label,var\(--dsw-alias-state-warn-primary,#d97706\)\)\}/)
+  assert.match(CSS, /\.skm-archive-action:hover:not\(:disabled\)\{[^}]*#d97706/)
+  // Other link actions keep the default link colour class only.
+  assert.match(CSS, /\.skm-link-btn\{appearance:none;border:0;background:transparent;color:var\(--dsw-alias-link/)
 })

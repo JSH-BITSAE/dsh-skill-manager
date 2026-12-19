@@ -7,6 +7,9 @@ DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部
 - **全部技能**：列表只放名称、来源徽标、描述与操作（归档/只读），不再堆加载次数与路径/时间；
   路径、时间、大小、调用方式与加载情况都在点开后的详情里。技能按**可编辑的类别**分组（新建、重命名、删除、移入移出，或让默认模型一键智能分类），
   可折叠分组、搜索、按类别筛选、按名称/修改时间/加载次数排序。
+- 列表行里的「归档」动作为橙色（取 `--dsw-alias-state-warn-label` / `--dsw-alias-state-warn-primary`，兜底 `#d97706`），与蓝色的「复制指令」等链接操作区分，避免误点归档；悬停时保持橙色并带浅橙底色。
+- **复制指令**：每个活动且用户可调用的技能行右侧（「归档」/「只读」左边）有「复制指令」按钮，复制的内容是前后各带一个空格的 ` /<技能名> `（例如 ` /abaqus-compute `），可直接粘贴到会话输入框调用该技能；点击后按钮短暂显示「已复制」（1.6 秒），剪贴板不可用时显示「复制失败」。归档技能与仅模型可见（`userInvocable: false`）的技能不显示该按钮。
+- **会话里的 `/` 菜单同步分组**：在会话输入框键入 `/` 呼出的技能列表按插件里的类别分组排序（小节标题即类别名，「未分类」在最后），改名、移动或删除类别后下次呼出即生效；命令组与 `@` 引用不受影响。
 - **来源一到具体位置**：来源徽标显示「类别 · 根目录/包名」，例如 `用户技能 · data/skills`、
   `预设软件包 · dsh-agent-preset`、`插件 · dsh-office`；经 junction 接入的技能显示真实所在根（如 `skills-src`），
   详情里另有「来源根目录 / 软件包 / 链接来源」。
@@ -119,6 +122,17 @@ dsh plugin --profile web add "link:<本仓库路径>"
 - **限制与写入**：单文件读写上限 512 KB（`MAX_CONTENT_BYTES`，读取超限返回 `413 TOO_LARGE`，编辑超限时保存按钮禁用并标红提示）；写入走「同目录临时文件 + rename」原子替换，rename 被占用时退回直接重写并清理临时文件；保存后清空历史缓存，重新扫描清单。
 - **接口**：`GET /api/skill-manager/content?name=<技能名>` 返回 `{ ok, exists, editable, reason, archived, kind, path, root, content, hash, size, mtimeMs, maxBytes }`（`reason` 为 `''` / `readonly` / `archived` / `virtual` / `missing`）；保存通过既有动作路由 `POST /api/skill-manager/action` 的 `{ action: "skill.save", name, content, baseHash, force? }`，成功返回 `{ result: { name, path, size, mtimeMs, hash }, inventory }`。
 
+## 会话里的 `/` 菜单分组
+
+DSH Web 的输入触发菜单（`ctx.inputTriggers`）按 source 分组显示。内置 `dsh-client-ui-skill` 注册了 `trigger:'/'`、`name:'skill'` 的 source，用 `skills/list` RPC 取当前会话可见的全部技能候选（每项 `{ name, description }`），整块只显示一个「技能」标题。本插件不改 DSH 源码，而是在客户端包装这个 source：
+
+- **接入**：`package.json` 的 `dsh.client.inject` 增加 `@deepseek-ai/dsh-client-ui-input-trigger`，Client 本体 `inject` 增加 `inputTriggers`；`apply` 里调用 `installSlashGrouping(service, annotate)`。
+- **包装方式**：对已注册的 `skill` source 直接替换其 `candidates`；若它在本插件之后才注册，则通过包装 `inputTriggers.registerSource` 在注册完成时接上（另有几次延迟重试兜底）。只改 `candidates` 的输出，原 source 的 `order`、`onPick`（选择后仍插入 `/name `）、`warm`、`lexicon`、`openReference`、`matchEnter` 等全部保持原样；其他 source（命令、`@` 文件/会话引用）不动；插件重载/卸载时把原 `candidates` 还原。
+- **分组规则**：每次 `candidates` 先调用原函数（内置的名称模糊搜索与排序不变），随后用插件 store 里的 `categories` 顺序对命中项做**稳定**排序（同类别内保持原顺序），并给每项附加 `section: 类别名`。`section` 是 `InputTriggerCandidate` 的官方可选字段：菜单据此渲染小节标题并自动隐藏原来的「技能」组标题。技能未归属、类别 id 失效或不在 inventory 中的，统一落到最后的「未分类」小节。筛选后只保留命中项，因此空类别自动消失；类别顺序与「管理类别」弹窗中的显示顺序一致。
+- **数据来源与刷新**：包装函数读取插件 store 的同一份 inventory（即 `GET /api/skill-manager/inventory` 返回的 `categories` 与每个技能的 `categoryId`）。面板还没打开过时，首次呼出 `/` 会等待一次 inventory 加载（失败则退回官方平铺列表，不抛错）；之后直接使用内存缓存，距上次更新超过 4 秒时在后台刷新（不阻塞本次候选）。在「管理类别」或详情弹窗里改名、删除、移动后 store 立即更新，下一次呼出或继续输入即按新分组显示。
+- **复制指令**：技能行右侧的「复制指令」写入剪贴板的文本固定为 ` /<技能名> `——开头和结尾各一个空格，中间是 `/技能名`（如 ` /abaqus-compute `）；优先用 `navigator.clipboard.writeText`，不可用时退回隐藏 textarea + `execCommand('copy')`。按钮悬停 `title` 也保留同样的前后空格。
+- **兼容边界**：依赖内置 source 的 `trigger:'/'`、`name:'skill'` 与候选 `section` 字段（DSH 0.3.x）。如果未来 DSH 改了 source 名称或不再支持 `section`，包装器找不到目标或菜单忽略该字段时会退回官方行为，不影响 `/` 的基本选择与发送。
+
 ## 创建与修改记录 / git 状态怎么取
 
 - 详情弹窗打开时才请求 `GET /api/skill-manager/history?name=<技能名>`；列表与统计不受影响。
@@ -205,6 +219,7 @@ $DSH_HOME/skills/
 
 - 只能归档**文件系统来源**的技能；`node_modules` 内的内置/插件技能是「只读」。
 - 全文预览/编辑只针对技能的指令文件（`SKILL.md` 或扁平 `.md`），不提供技能目录里其他脚本、参考文件的编辑；不重写 frontmatter，修改元数据（如 `description`）需自行保持 YAML 格式正确。
+- `/` 菜单分组是纯客户端包装：只作用于 Web 会话输入框的技能候选，不改变宿主 `skills/list` 的返回顺序，也不影响 TUI/ACP 等其它入口；DSH 改动内置 source 约定时会自动退回官方平铺列表。
 - 指令文件超过 512 KB 时不能预览或编辑；预览为轻量渲染，不执行 Markdown 内嵌 HTML，也不渲染 LaTeX 数学公式。
 - 统计以会话日志为准；日志出现前的技能使用无法回溯（本来就没有记录）。
 - 首次统计需要几秒（后台进行，不阻塞对话）；期间列表里的加载次数先显示旧的/空的。

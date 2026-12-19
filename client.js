@@ -140,6 +140,9 @@ window.__ModuleLoader__.load({
       'archived.at': '归档于 {time}',
       'archived.missing': '归档文件已不存在',
       'action.view': '查看',
+      'action.copyCommand': '复制指令',
+      'action.copied': '已复制',
+      'action.copyFailed': '复制失败',
       'action.archive': '归档',
       'action.restore': '恢复',
       'action.delete': '彻底删除',
@@ -386,6 +389,9 @@ window.__ModuleLoader__.load({
       'archived.at': 'Archived {time}',
       'archived.missing': 'Archived files are missing',
       'action.view': 'View',
+      'action.copyCommand': 'Copy command',
+      'action.copied': 'Copied',
+      'action.copyFailed': 'Copy failed',
       'action.archive': 'Archive',
       'action.restore': 'Restore',
       'action.delete': 'Delete permanently',
@@ -806,6 +812,134 @@ window.__ModuleLoader__.load({
     }
 
     /* --------------------------------------------------------------------- */
+    /* "/" menu grouping: reuse the panel categories on the built-in skill   */
+    /* trigger source                                                        */
+    /* --------------------------------------------------------------------- */
+
+    const SKILL_GROUPING_FLAG = '__skmSkillGrouping'
+
+    /**
+     * Reorder "/" skill candidates by the panel's category order and attach a
+     * section heading to each group. Order is stable inside a category; skills
+     * without a valid assignment fall into the trailing "Uncategorized" section.
+     */
+    function groupSkillCandidates(candidates, data, t) {
+      if (!Array.isArray(candidates) || candidates.length === 0) return candidates
+      const allCategories = Array.isArray(data?.categories) ? data.categories : []
+      const categories = allCategories.filter(category => category !== null && typeof category === 'object' && typeof category.id === 'string')
+      const order = new Map(categories.map((category, index) => [category.id, index]))
+      const names = new Map(categories.map(category => [category.id, typeof category.name === 'string' ? category.name : '']))
+      const assignment = new Map()
+      for (const skill of Array.isArray(data?.skills) ? data.skills : []) {
+        if (skill !== null && typeof skill === 'object' && typeof skill.name === 'string') {
+          const categoryId = typeof skill.categoryId === 'string' ? skill.categoryId : ''
+          if (order.has(categoryId)) assignment.set(skill.name, categoryId)
+        }
+      }
+      const unclassified = typeof t === 'function' ? t('cat.unclassified') : '未分类'
+      const ranked = candidates.map((item, index) => {
+        const categoryId = assignment.get(item?.name)
+        const known = categoryId !== undefined
+        return {
+          item,
+          index,
+          rank: known ? order.get(categoryId) : categories.length,
+          section: known ? names.get(categoryId) : unclassified,
+        }
+      })
+      ranked.sort((left, right) => left.rank - right.rank || left.index - right.index)
+      return ranked.map(({ item, section }) => ({ ...item, section }))
+    }
+
+    /**
+     * Augment the built-in skill trigger source (trigger '/', name 'skill'):
+     * its candidates are regrouped by panel categories while its fetching,
+     * caching, warm-up, lexicon, openReference and pick behavior stay intact.
+     * Works whether that source registered before or after this call; the
+     * returned disposer restores the original source.
+     */
+    function installSlashGrouping(service, annotate) {
+      if (service === null || typeof service !== 'object') return () => {}
+      const listSources = () => {
+        try {
+          const sources = service.live?.sources
+          return Array.isArray(sources) ? sources : []
+        } catch {
+          return []
+        }
+      }
+      const unwrap = (source) => {
+        if (source === null || typeof source !== 'object') return
+        const wrapped = source[SKILL_GROUPING_FLAG]
+        if (typeof wrapped === 'function' && typeof wrapped.__skmOriginal === 'function' && source.candidates === wrapped) {
+          source.candidates = wrapped.__skmOriginal
+          delete source[SKILL_GROUPING_FLAG]
+        }
+      }
+      const wrap = (source) => {
+        if (source === null || typeof source !== 'object') return
+        if (source.trigger !== '/' || source.name !== 'skill') return
+        if (typeof source[SKILL_GROUPING_FLAG] === 'function') return
+        const original = source.candidates
+        if (typeof original !== 'function') return
+        const wrapped = async function skillGroupingCandidates(session, request) {
+          const items = await original.call(this, session, request)
+          try {
+            const next = await annotate(items, request, session)
+            return Array.isArray(next) ? next : items
+          } catch {
+            return items
+          }
+        }
+        wrapped.__skmOriginal = original
+        try {
+          source.candidates = wrapped
+          Object.defineProperty(source, SKILL_GROUPING_FLAG, { value: wrapped, configurable: true, writable: true, enumerable: false })
+        } catch {
+          try {
+            source.candidates = original
+          } catch {
+            // Leave the source untouched when it cannot be augmented.
+          }
+          return
+        }
+      }
+      let restoreRegister = () => {}
+      try {
+        const originalRegister = service.registerSource
+        if (typeof originalRegister === 'function') {
+          const patched = function registerGroupedSkillSource(source) {
+            const dispose = originalRegister.call(this, source)
+            wrap(source)
+            if (typeof dispose !== 'function') return dispose
+            return () => {
+              unwrap(source)
+              return dispose()
+            }
+          }
+          service.registerSource = patched
+          if (service.registerSource === patched) {
+            restoreRegister = () => {
+              if (service.registerSource === patched) service.registerSource = originalRegister
+            }
+          }
+        }
+      } catch {
+        restoreRegister = () => {}
+      }
+      for (const source of listSources()) wrap(source)
+      // Late registration through an unpatchable service still gets picked up.
+      const timers = [120, 450, 1200, 3000].map(delay => setTimeout(() => {
+        for (const source of listSources()) wrap(source)
+      }, delay))
+      return () => {
+        for (const timer of timers) clearTimeout(timer)
+        restoreRegister()
+        for (const source of listSources()) unwrap(source)
+      }
+    }
+
+    /* --------------------------------------------------------------------- */
     /* primitives                                                            */
     /* --------------------------------------------------------------------- */
 
@@ -823,10 +957,10 @@ window.__ModuleLoader__.load({
       }, children)
     }
 
-    function LinkButton({ children, onClick, danger, disabled, title }) {
+    function LinkButton({ children, onClick, danger, disabled, title, className }) {
       return h('button', {
         type: 'button',
-        className: `skm-link-btn${danger === true ? ' skm-link-danger' : ''}`,
+        className: `skm-link-btn${danger === true ? ' skm-link-danger' : ''}${typeof className === 'string' && className !== '' ? ` ${className}` : ''}`,
         onClick,
         disabled: disabled === true,
         title,
@@ -1048,7 +1182,62 @@ window.__ModuleLoader__.load({
     /* rows and groups                                                       */
     /* --------------------------------------------------------------------- */
 
+    /* --------------------------------------------------------------------- */
+    /* copy a "/name" invocation command to the clipboard                    */
+    /* --------------------------------------------------------------------- */
+
+    /** Clipboard payload: one leading and one trailing space around "/<name>". */
+    function slashCommandFor(name) {
+      return ` /${name} `
+    }
+
+    /** Copy plain text: async clipboard API first, hidden-textarea fallback. */
+    async function copyTextToClipboard(text) {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined
+          && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text)
+          return true
+        }
+      } catch {
+        // Permission denied or unavailable: try the legacy path.
+      }
+      try {
+        if (typeof document === 'undefined' || typeof document.createElement !== 'function') return false
+        const area = document.createElement('textarea')
+        area.value = text
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.top = '0'
+        area.style.left = '0'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.focus()
+        area.select()
+        const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+        area.remove()
+        return ok === true
+      } catch {
+        return false
+      }
+    }
+
     function SkillRow({ skill, t, busy, archived, onView, onArchive, onRestore, onDelete }) {
+      const [copyState, setCopyState] = useState('idle')
+      const copyTimer = useRef(null)
+      useEffect(() => () => {
+        if (copyTimer.current !== null) clearTimeout(copyTimer.current)
+      }, [])
+      const copyCommand = useCallback(() => {
+        if (copyTimer.current !== null) clearTimeout(copyTimer.current)
+        void copyTextToClipboard(slashCommandFor(skill.name)).then((ok) => {
+          setCopyState(ok ? 'copied' : 'failed')
+          copyTimer.current = setTimeout(() => {
+            setCopyState('idle')
+            copyTimer.current = null
+          }, 1600)
+        })
+      }, [skill.name])
       const main = h('button', {
         type: 'button',
         className: 'skm-row-main',
@@ -1069,16 +1258,33 @@ window.__ModuleLoader__.load({
         : h('span', { className: 'skm-row-desc' }, skill.description),
       )
 
-      const actions = h('div', { className: 'skm-row-actions' },
-        archived === true
-          ? [
-              h(LinkButton, { key: 'restore', onClick: () => onRestore(skill), disabled: busy }, t('action.restore')),
-              h(LinkButton, { key: 'delete', danger: true, onClick: () => onDelete(skill), disabled: busy }, t('action.delete')),
-            ]
-          : skill.archivable === true
-            ? h(LinkButton, { key: 'archive', onClick: () => onArchive(skill), disabled: busy }, t('action.archive'))
-            : h('span', { key: 'readonly', className: 'skm-readonly', title: t('badge.readonlyHint') }, t('badge.readonly')),
-      )
+      // A "/name" command only resolves for active, user-invocable skills;
+      // archived and model-only skills do not offer the copy action.
+      const canCopy = archived !== true && !(skill.invocation !== undefined && skill.invocation.user === false)
+      const actionItems = []
+      if (canCopy) {
+        actionItems.push(h('button', {
+          key: 'copy',
+          type: 'button',
+          className: `skm-link-btn skm-copy-btn${copyState === 'copied' ? ' skm-copy-done' : ''}${copyState === 'failed' ? ' skm-copy-failed' : ''}`,
+          'data-skm-copy': skill.name,
+          'aria-label': `${t('action.copyCommand')} ${skill.name}`,
+          title: slashCommandFor(skill.name),
+          disabled: busy === true,
+          onClick: copyCommand,
+        }, copyState === 'copied' ? t('action.copied') : copyState === 'failed' ? t('action.copyFailed') : t('action.copyCommand')))
+      }
+      if (archived === true) {
+        actionItems.push(
+          h(LinkButton, { key: 'restore', onClick: () => onRestore(skill), disabled: busy }, t('action.restore')),
+          h(LinkButton, { key: 'delete', danger: true, onClick: () => onDelete(skill), disabled: busy }, t('action.delete')),
+        )
+      } else if (skill.archivable === true) {
+        actionItems.push(h(LinkButton, { key: 'archive', className: 'skm-archive-action', onClick: () => onArchive(skill), disabled: busy }, t('action.archive')))
+      } else {
+        actionItems.push(h('span', { key: 'readonly', className: 'skm-readonly', title: t('badge.readonlyHint') }, t('badge.readonly')))
+      }
+      const actions = h('div', { className: 'skm-row-actions' }, actionItems)
 
       return h('div', { className: `skm-row${archived === true ? ' skm-row-archived' : ''}` }, main, actions)
     }
@@ -2883,8 +3089,12 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
 .skm-link-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#0000000d)}
 .skm-link-btn:disabled{opacity:.45;cursor:default}
 .skm-link-btn:focus-visible{outline:2px solid color-mix(in srgb,var(--skm-primary) 55%,transparent);outline-offset:1px}
+.skm-copy-done{color:var(--dsw-alias-state-success-primary,#2f9e6e)}
+.skm-copy-failed{color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545))}
 .skm-link-danger{color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary,#d64545))}
 .skm-link-danger:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 9%,transparent)}
+.skm-archive-action{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary,#d97706))}
+.skm-archive-action:hover:not(:disabled){color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary,#d97706));background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#d97706) 10%,transparent)}
 .skm-empty{border:1px dashed var(--dsw-alias-border-l2,#d0d7de);border-radius:14px;padding:44px 24px;text-align:center;color:var(--dsw-alias-label-secondary,#57606a);background:var(--dsw-alias-bg-layer-1,#fff)}
 .skm-empty-mark{font-size:28px;line-height:1;color:var(--dsw-alias-label-tertiary,#8c959f);margin-bottom:10px}
 .skm-empty h2{margin:0 0 5px;font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary,#1f2328)}
@@ -3176,6 +3386,33 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         }
       }, 'skill-manager: panel seats')
 
+      // The "/" menu's skill source lists all user-invocable skills; regroup
+      // those candidates with this plugin's categories (section headings).
+      ctx.effect(() => {
+        let service
+        try {
+          service = ctx.inputTriggers ?? ctx.get?.('inputTriggers')
+        } catch {
+          service = undefined
+        }
+        if (service === null || service === undefined) return () => {}
+        const annotate = async (items) => {
+          if (!Array.isArray(items) || items.length === 0) return items
+          let data = store.state.data
+          if (data === null) {
+            try {
+              data = await store.load(false)
+            } catch {
+              return items
+            }
+          } else if (Date.now() - (store.state.at ?? 0) > FRESH_MS) {
+            void store.load(false).catch(() => {})
+          }
+          return groupSkillCandidates(items, data, t)
+        }
+        return installSlashGrouping(service, annotate)
+      }, 'skill-manager: slash menu grouping')
+
       // Read-only diagnostics handle for browser verification.
       if (typeof window !== 'undefined') {
         window.__dshSkillManager = { store }
@@ -3183,7 +3420,7 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
     }
 
     return {
-      inject: ['slots', 'locale', 'layout'],
+      inject: ['slots', 'locale', 'layout', 'inputTriggers'],
       apply,
       // Read-only handles for this package's own tests.
       __test: {
@@ -3196,6 +3433,10 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         CategoryManagerDialog,
         SkillContentDialog,
         renderSkillMarkdown,
+        slashCommandFor,
+        copyTextToClipboard,
+        groupSkillCandidates,
+        installSlashGrouping,
         StatsPanel,
         UsageBlock,
         HistoryView,
