@@ -45,7 +45,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, wr
 import { randomUUID, createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -91,6 +91,7 @@ const DEFAULT_CONFIG = Object.freeze({
   statsScanBudgetMs: 20000,
   gitTimeoutMs: 6000,
   historyCacheTtlMs: 20000,
+  gitPath: '',
 })
 
 /** Filesystem sources whose skills this plugin may move. */
@@ -266,6 +267,7 @@ function normalizeConfig(raw) {
     statsScanBudgetMs: positiveInteger(source.statsScanBudgetMs, DEFAULT_CONFIG.statsScanBudgetMs, 300000),
     gitTimeoutMs: positiveInteger(source.gitTimeoutMs, DEFAULT_CONFIG.gitTimeoutMs, 60000),
     historyCacheTtlMs: positiveInteger(source.historyCacheTtlMs, DEFAULT_CONFIG.historyCacheTtlMs, 600000),
+    gitPath: typeof source.gitPath === 'string' ? source.gitPath.trim() : '',
   }
 }
 
@@ -1610,6 +1612,172 @@ async function actionSkillSave(ctx, config, state, body) {
   }
 }
 
+/* ------------------------------------------------------------------------- */
+/* save-and-commit: commit one skill's instruction file to its Git repository */
+/* ------------------------------------------------------------------------- */
+
+/** Upper bound for one commit invocation; pre-commit hooks can take a while. */
+const GIT_COMMIT_TIMEOUT_MS = 60000
+
+/** Pick the git executable: config.gitPath, then $DSH_GIT_PATH, then git on PATH / known locations. */
+async function resolveCommitGitBinary(config) {
+  const configured = typeof config?.gitPath === 'string' ? config.gitPath.trim() : ''
+  if (configured !== '') return configured
+  const fromEnv = typeof process.env.DSH_GIT_PATH === 'string' ? process.env.DSH_GIT_PATH.trim() : ''
+  if (fromEnv !== '') return fromEnv
+  for (const candidate of ['git', ...GIT_CANDIDATES]) {
+    try {
+      await execFileAsync(candidate, ['--version'], { timeout: 5000, windowsHide: true })
+      return candidate
+    } catch {
+      // try the next candidate
+    }
+  }
+  return 'git'
+}
+
+/** Environment for commit git commands: never prompt, no inherited repository overrides. */
+function gitCommitEnvironment() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
+  for (const key of [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX',
+  ]) delete env[key]
+  return env
+}
+
+/** Run one git command without a shell and resolve with its exit information. */
+function runCommitGit(binary, args, cwd) {
+  return new Promise((done) => {
+    execFile(binary, args, {
+      cwd,
+      env: gitCommitEnvironment(),
+      windowsHide: true,
+      timeout: GIT_COMMIT_TIMEOUT_MS,
+      maxBuffer: 4 * 1024 * 1024,
+      encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      if (error === null || error === undefined) {
+        done({ ok: true, code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), spawnError: null, failure: '' })
+        return
+      }
+      const spawnError = error.code === 'ENOENT' || error.code === 'EACCES' ? error : null
+      const code = typeof error.code === 'number' ? error.code : -1
+      done({
+        ok: false,
+        code,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? ''),
+        spawnError,
+        failure: String(error.message ?? ''),
+      })
+    })
+  })
+}
+
+/** One readable line from a git result, for an error message. */
+function gitCommitDetail(result) {
+  const text = (result.stderr || result.stdout || result.spawnError?.message || result.failure || '').trim()
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line !== '')
+  const meaningful = lines.find(line => !/^hint:/i.test(line)) ?? lines[0] ?? ''
+  return meaningful.replace(/^fatal:\s*/i, '').slice(0, 300)
+}
+
+/** Whether git refused a path because an ignore rule matches it. */
+function isIgnoredPathError(result) {
+  return /ignored by one of your \.gitignore files/i.test(`${result.stderr}\n${result.stdout}`)
+}
+
+/**
+ * Commit only the skill's instruction file to the Git repository that contains
+ * it. The path is resolved from the live catalog by skill name (never supplied
+ * by the browser), and only active, user-owned filesystem skills are allowed —
+ * the same writable rule as skill.save. Never pushes, inits, changes config,
+ * bypasses hooks, or touches other pending changes in the repository.
+ */
+async function commitSkillFile(ctx, config, state, body) {
+  const target = await resolveContentTarget(ctx, config, state, body.name)
+  if (target.exists === false) {
+    if (target.reason === 'virtual') throw new ApiError(409, 'NOT_EDITABLE', '这个技能没有独立的指令文件，无法提交')
+    throw new ApiError(404, 'NOT_FOUND', '技能的指令文件已不存在')
+  }
+  if (target.archived === true) throw new ApiError(409, 'READ_ONLY', '已归档的技能不能直接提交，请先恢复')
+  if (target.editable !== true) throw new ApiError(403, 'READ_ONLY', '只读技能（来自已安装的包或内置目录）不能提交')
+  const guardRel = relative(target.root, target.path)
+  if (guardRel === '' || guardRel.startsWith('..') || isAbsolute(guardRel) || insideNodeModules(target.path) || insideNodeModules(target.root)) {
+    throw new ApiError(403, 'READ_ONLY', '拒绝提交技能目录之外的文件')
+  }
+  const file = target.path
+  const info = await statSafe(file)
+  if (info === undefined || !info.isFile()) throw new ApiError(404, 'NOT_FOUND', '技能的指令文件已不存在')
+  const git = await resolveCommitGitBinary(config)
+  const dir = dirname(file)
+
+  const top = await runCommitGit(git, ['-C', dir, 'rev-parse', '--show-toplevel'], dir)
+  if (!top.ok) {
+    if (top.spawnError) throw new ApiError(503, 'GIT_UNAVAILABLE', `未找到可用的 git：${gitCommitDetail(top) || git}`)
+    if (!/not a git repository/i.test(`${top.stderr}\n${top.stdout}`) && top.code !== 128) {
+      throw new ApiError(500, 'GIT_FAILED', gitCommitDetail(top) || 'git rev-parse failed')
+    }
+    throw new ApiError(409, 'NOT_A_GIT_REPO', '该文件不在 Git 仓库中')
+  }
+  const topLine = top.stdout.trim().split(/\r?\n/)[0] ?? ''
+  const repoRoot = topLine === '' ? '' : resolve(topLine)
+  const rel = repoRoot === '' ? '' : relative(repoRoot, file).split('\\').join('/')
+  if (repoRoot === '' || rel === '' || rel === '..' || rel.startsWith('../') || pathKey(resolve(repoRoot, rel)) !== pathKey(file)) {
+    throw new ApiError(409, 'NOT_A_GIT_REPO', '该文件不在 Git 仓库中')
+  }
+  const inRepo = (args) => runCommitGit(git, ['-C', repoRoot, ...args], dir)
+
+  // Decide by the index, not by `check-ignore`: that command never reports a
+  // tracked path, yet `git add` still refuses an ignored ancestor directory
+  // unless forced.
+  const trackedResult = await inRepo(['ls-files', '--error-unmatch', '--', rel])
+  const tracked = trackedResult.ok
+  if (!tracked) {
+    const ignored = await inRepo(['check-ignore', '--quiet', '--', rel])
+    if (ignored.ok) throw new ApiError(409, 'GIT_IGNORED', '该文件被 .gitignore 忽略')
+    if (ignored.code !== 1) throw new ApiError(500, 'GIT_FAILED', gitCommitDetail(ignored) || 'git check-ignore failed')
+  }
+
+  const status = await inRepo(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all', '--', rel])
+  if (!status.ok) throw new ApiError(500, 'GIT_FAILED', gitCommitDetail(status) || 'git status failed')
+  const changes = status.stdout.split(/\r?\n/).filter(line => line !== '')
+  if (changes.length === 0) return { committed: false, reason: 'clean', repoRoot, relativePath: rel }
+  if (changes.some(line => /^(DD|AU|UD|UA|DU|AA|UU) /.test(line))) {
+    throw new ApiError(409, 'GIT_UNMERGED', '该文件有未解决的合并冲突')
+  }
+
+  // `-f` only overrides the ignore refusal for an already tracked path; an
+  // untracked ignored file was rejected above and can never be added here.
+  const added = await inRepo(tracked ? ['add', '-f', '--', rel] : ['add', '--', rel])
+  if (!added.ok) {
+    if (isIgnoredPathError(added)) throw new ApiError(409, 'GIT_IGNORED', '该文件被 .gitignore 忽略')
+    throw new ApiError(500, 'GIT_FAILED', gitCommitDetail(added) || 'git add failed')
+  }
+
+  const message = `docs: ${tracked ? '更新' : '新增'} ${rel}`
+  const committed = await inRepo(['commit', '-m', message, '--', rel])
+  if (!committed.ok) {
+    const detail = gitCommitDetail(committed)
+    if (/nothing (added )?to commit|no changes added to commit/i.test(`${detail} ${committed.stdout}`)) {
+      return { committed: false, reason: 'clean', repoRoot, relativePath: rel }
+    }
+    if (isIgnoredPathError(committed)) throw new ApiError(409, 'GIT_IGNORED', '该文件被 .gitignore 忽略')
+    if (committed.spawnError) throw new ApiError(503, 'GIT_UNAVAILABLE', `未找到可用的 git：${detail}`)
+    throw new ApiError(500, 'GIT_FAILED', detail || 'git commit failed')
+  }
+  const head = await inRepo(['rev-parse', '--short', 'HEAD'])
+  return {
+    committed: true,
+    reason: 'committed',
+    hash: head.ok ? head.stdout.trim() : '',
+    message,
+    repoRoot,
+    relativePath: rel,
+  }
+}
+
 /** Default-model availability surfaced to the browser for the classify button. */
 function describeAi(ctx) {
   const info = { available: false, provider: '', model: '' }
@@ -2385,6 +2553,7 @@ async function handleAction(ctx, config, state, stats, request, serialize) {
       else if (action === 'category.assign') result = actionCategoryAssign(state, body)
       else if (action === 'category.auto') result = await actionCategoryAuto(ctx, config, state)
       else if (action === 'skill.save') result = await actionSkillSave(ctx, config, state, body)
+      else if (action === 'skill.commit') result = await commitSkillFile(ctx, config, state, body)
       else if (action === 'stats.refresh') result = { refreshed: true }
       else throw new ApiError(400, 'UNKNOWN_ACTION', `unknown action '${clip(action, 80)}'`)
       if (action.startsWith('category.')) await saveState(state)
@@ -2981,4 +3150,11 @@ export const __test = {
   handleContent,
   actionSkillSave,
   writeFileTextAtomic,
+  GIT_COMMIT_TIMEOUT_MS,
+  resolveCommitGitBinary,
+  gitCommitEnvironment,
+  runCommitGit,
+  gitCommitDetail,
+  isIgnoredPathError,
+  commitSkillFile,
 }

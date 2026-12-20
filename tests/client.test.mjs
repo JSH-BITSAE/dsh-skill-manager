@@ -69,6 +69,8 @@ const {
   ConfirmDeleteDialog,
   CategoryManagerDialog,
   SkillContentDialog,
+  SkillContentActions,
+  commitErrorText,
   renderSkillMarkdown,
   slashCommandFor,
   groupSkillCandidates,
@@ -805,6 +807,9 @@ test('dictionaries cover the full-text editor keys in both languages', () => {
     'editor.unsaved', 'editor.chars', 'editor.lines', 'editor.tooLarge', 'editor.discardBody',
     'editor.keepEditing', 'editor.discardAndClose', 'conflict.title', 'conflict.body',
     'conflict.reloadHint', 'notice.saved',
+    'action.saveCommit', 'action.savingCommit', 'notice.savedCommitted', 'notice.committed',
+    'notice.savedNothingToCommit', 'notice.nothingToCommit', 'error.commit', 'error.commitAfterSave',
+    'error.commitNotRepo', 'error.commitIgnored', 'error.commitNoGit',
   ]
   for (const key of keys) {
     assert.equal(typeof dictionaries.zh[key], 'string', `zh: ${key}`)
@@ -1106,4 +1111,100 @@ test('row archive action carries the orange warning colour class', { skip }, () 
   assert.match(CSS, /\.skm-archive-action:hover:not\(:disabled\)\{[^}]*#d97706/)
   // Other link actions keep the default link colour class only.
   assert.match(CSS, /\.skm-link-btn\{appearance:none;border:0;background:transparent;color:var\(--dsw-alias-link/)
+})
+
+/* ------------------------------------------------------------------------- */
+/* save and save-with-commit footer actions                                  */
+/* ------------------------------------------------------------------------- */
+
+function renderContentActions(overrides) {
+  return render(runtime.React.createElement(SkillContentActions, {
+    t,
+    mode: 'edit',
+    editable: true,
+    dirty: false,
+    busy: false,
+    busyKind: null,
+    tooLarge: false,
+    phase: 'ready',
+    onDiscard: () => {},
+    onSave: () => {},
+    onSaveCommit: () => {},
+    onEdit: () => {},
+    onClose: () => {},
+    ...overrides,
+  }))
+}
+
+function buttonFor(markup, action) {
+  const match = markup.match(new RegExp(`<button[^>]*data-skm-action="${action}"[^>]*>[^<]*</button>`))
+  assert.ok(match !== null, `button ${action} should exist in ${markup}`)
+  return match[0]
+}
+
+test('content footer offers save and save-with-commit as separate buttons with correct priority', () => {
+  const clean = renderContentActions({ dirty: false })
+  const saveClean = buttonFor(clean, 'save')
+  const commitClean = buttonFor(clean, 'save-commit')
+  assert.match(saveClean, /disabled=""/)
+  assert.doesNotMatch(saveClean, /skm-btn-primary/)
+  assert.match(saveClean, />保存</)
+  assert.doesNotMatch(commitClean, /disabled=""/)
+  assert.match(commitClean, /class="skm-btn skm-btn-primary"/)
+  assert.match(commitClean, />保存并提交</)
+  assert.ok(clean.indexOf('data-skm-action="save"') < clean.indexOf('data-skm-action="save-commit"'))
+  assert.ok(clean.indexOf('data-skm-action="save-commit"') < clean.indexOf('>关闭<'))
+  // Clean existing files have no discard button and still allow commit retry.
+  assert.doesNotMatch(clean, />放弃修改</)
+
+  const dirty = renderContentActions({ dirty: true })
+  assert.doesNotMatch(buttonFor(dirty, 'save'), /disabled=""/)
+  assert.doesNotMatch(buttonFor(dirty, 'save-commit'), /disabled=""/)
+  assert.match(dirty, />放弃修改</)
+  assert.ok(dirty.indexOf('>放弃修改<') < dirty.indexOf('data-skm-action="save"'))
+
+  const huge = renderContentActions({ dirty: true, tooLarge: true })
+  assert.match(buttonFor(huge, 'save'), /disabled=""/)
+  assert.match(buttonFor(huge, 'save-commit'), /disabled=""/)
+
+  const preview = renderContentActions({ mode: 'preview' })
+  assert.match(preview, />编辑</)
+  assert.doesNotMatch(preview, /data-skm-action="save"/)
+  assert.match(preview, />关闭</)
+
+  const readOnly = renderContentActions({ editable: false, mode: 'preview' })
+  assert.doesNotMatch(readOnly, />编辑</)
+  assert.match(readOnly, />关闭</)
+})
+
+test('running save and save-with-commit show their own progress label and disable both', () => {
+  const saving = renderContentActions({ dirty: true, busy: true, busyKind: 'save' })
+  const saveBtn = buttonFor(saving, 'save')
+  const commitBtn = buttonFor(saving, 'save-commit')
+  assert.match(saveBtn, /disabled=""/)
+  assert.match(saveBtn, />保存中…</)
+  assert.match(commitBtn, /disabled=""/)
+  assert.match(commitBtn, />保存并提交</)
+  assert.doesNotMatch(commitBtn, /保存并提交中/)
+
+  const committing = renderContentActions({ dirty: true, busy: true, busyKind: 'commit' })
+  const saveBtn2 = buttonFor(committing, 'save')
+  const commitBtn2 = buttonFor(committing, 'save-commit')
+  assert.match(saveBtn2, /disabled=""/)
+  assert.match(saveBtn2, />保存</)
+  assert.match(commitBtn2, /disabled=""/)
+  assert.match(commitBtn2, />保存并提交中…</)
+  assert.match(commitBtn2, /class="skm-btn skm-btn-primary"/)
+})
+
+test('commit error text maps known codes and passes other messages through', () => {
+  assert.equal(commitErrorText({ code: 'NOT_A_GIT_REPO', message: 'x' }, t), '该文件不在 Git 仓库中')
+  assert.equal(commitErrorText({ code: 'GIT_IGNORED' }, t), '该文件被 .gitignore 忽略')
+  assert.equal(commitErrorText({ code: 'GIT_UNAVAILABLE' }, t), '未找到可用的 git')
+  assert.equal(commitErrorText(Object.assign(new Error('boom'), { code: 'GIT_FAILED' }), t), 'boom')
+  assert.equal(commitErrorText(new Error('hook failed'), t), 'hook failed')
+  assert.equal(t('error.commit', { error: 'boom' }), '提交失败：boom')
+  assert.equal(t('error.commitAfterSave', { error: 'boom' }), '已保存，但提交失败：boom')
+  assert.equal(t('notice.savedCommitted', { hash: 'abc1234' }), '已保存并提交 abc1234')
+  assert.equal(dictionaries.en['action.saveCommit'], 'Save & commit')
 })

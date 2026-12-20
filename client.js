@@ -152,6 +152,17 @@ window.__ModuleLoader__.load({
       'action.autoClassify': '智能分类',
       'action.classifying': '分类中…',
       'action.save': '保存',
+      'action.saveCommit': '保存并提交',
+      'action.savingCommit': '保存并提交中…',
+      'notice.savedCommitted': '已保存并提交 {hash}',
+      'notice.committed': '已提交 {hash}',
+      'notice.savedNothingToCommit': '已保存 · 没有需要提交的更改',
+      'notice.nothingToCommit': '没有需要提交的更改',
+      'error.commit': '提交失败：{error}',
+      'error.commitAfterSave': '已保存，但提交失败：{error}',
+      'error.commitNotRepo': '该文件不在 Git 仓库中',
+      'error.commitIgnored': '该文件被 .gitignore 忽略',
+      'error.commitNoGit': '未找到可用的 git',
       'action.remove': '删除',
       'action.confirmRemove': '确认删除',
       'categories.title': '管理类别',
@@ -401,6 +412,17 @@ window.__ModuleLoader__.load({
       'action.autoClassify': 'Smart classify',
       'action.classifying': 'Classifying…',
       'action.save': 'Save',
+      'action.saveCommit': 'Save & commit',
+      'action.savingCommit': 'Saving & committing…',
+      'notice.savedCommitted': 'Saved and committed {hash}',
+      'notice.committed': 'Committed {hash}',
+      'notice.savedNothingToCommit': 'Saved · nothing to commit',
+      'notice.nothingToCommit': 'Nothing to commit',
+      'error.commit': 'Commit failed: {error}',
+      'error.commitAfterSave': 'Saved, but the commit failed: {error}',
+      'error.commitNotRepo': 'this file is not inside a Git repository',
+      'error.commitIgnored': 'this file is ignored by .gitignore',
+      'error.commitNoGit': 'no usable git executable was found',
       'action.remove': 'Remove',
       'action.confirmRemove': 'Confirm removal',
       'categories.title': 'Manage categories',
@@ -943,16 +965,18 @@ window.__ModuleLoader__.load({
     /* primitives                                                            */
     /* --------------------------------------------------------------------- */
 
-    function Button({ children, onClick, variant, disabled, title, type, autofocus }) {
+    function Button({ children, onClick, variant, disabled, title, type, autofocus, className, dataAction }) {
       const classes = ['skm-btn']
       if (variant === 'primary') classes.push('skm-btn-primary')
       if (variant === 'danger') classes.push('skm-btn-danger')
+      if (typeof className === 'string' && className !== '') classes.push(className)
       return h('button', {
         type: type ?? 'button',
         className: classes.join(' '),
         onClick,
         disabled: disabled === true,
         title,
+        'data-skm-action': dataAction,
         'data-autofocus': autofocus === true ? '' : undefined,
       }, children)
     }
@@ -2022,6 +2046,45 @@ window.__ModuleLoader__.load({
      * hash from the last read, so a concurrent disk change surfaces as a
      * conflict instead of being overwritten silently.
      */
+    /** Turn a commit failure into the text shown in the notice. */
+    function commitErrorText(error, t) {
+      if (error !== null && typeof error === 'object') {
+        if (error.code === 'NOT_A_GIT_REPO') return t('error.commitNotRepo')
+        if (error.code === 'GIT_IGNORED') return t('error.commitIgnored')
+        if (error.code === 'GIT_UNAVAILABLE') return t('error.commitNoGit')
+      }
+      return error instanceof Error ? error.message : String(error)
+    }
+
+    /**
+     * Footer actions of the full-text dialog: Discard (when dirty) → Save →
+     * Save & commit (primary) → Close. Only the running action shows its
+     * progress label, and both actions are disabled while either is running.
+     */
+    function SkillContentActions({ t, mode, editable, dirty, busy, busyKind, tooLarge, phase, onDiscard, onSave, onSaveCommit, onEdit, onClose }) {
+      const buttons = []
+      if (mode === 'edit' && editable) {
+        if (dirty) buttons.push(h(Button, { key: 'discard', disabled: busy, onClick: onDiscard }, t('action.discard')))
+        buttons.push(h(Button, {
+          key: 'save',
+          disabled: busy || !dirty || tooLarge || phase !== 'ready',
+          dataAction: 'save',
+          onClick: onSave,
+        }, busy === true && busyKind === 'save' ? t('action.saving') : t('action.save')))
+        buttons.push(h(Button, {
+          key: 'save-commit',
+          variant: 'primary',
+          disabled: busy || tooLarge || phase !== 'ready',
+          dataAction: 'save-commit',
+          onClick: onSaveCommit,
+        }, busy === true && busyKind === 'commit' ? t('action.savingCommit') : t('action.saveCommit')))
+      } else if (editable) {
+        buttons.push(h(Button, { key: 'edit', disabled: busy || phase !== 'ready', onClick: onEdit }, t('action.edit')))
+      }
+      buttons.push(h(Button, { key: 'close', disabled: busy, onClick: onClose, autofocus: true }, t('action.close')))
+      return h(React.Fragment, null, buttons)
+    }
+
     function SkillContentDialog({ item, t, onClose, onSaved }) {
       const [phase, setPhase] = useState('loading')
       const [info, setInfo] = useState(null)
@@ -2030,12 +2093,13 @@ window.__ModuleLoader__.load({
       const [hash, setHash] = useState('')
       const [mode, setMode] = useState('preview')
       const [error, setError] = useState(null)
+      const [feedback, setFeedback] = useState(null)
       const [conflict, setConflict] = useState(false)
-      const [saving, setSaving] = useState(false)
+      const [busyKind, setBusyKind] = useState(null)
       const [confirmDiscard, setConfirmDiscard] = useState(false)
       const aliveRef = useRef(true)
       const busyRef = useRef(false)
-      busyRef.current = saving
+      const busy = busyKind !== null
 
       useEffect(() => {
         aliveRef.current = true
@@ -2045,6 +2109,7 @@ window.__ModuleLoader__.load({
       const applyLoaded = useCallback((data) => {
         setInfo(data)
         setError(null)
+        setFeedback(null)
         setConflict(false)
         setConfirmDiscard(false)
         if (data.exists === false) {
@@ -2107,14 +2172,30 @@ window.__ModuleLoader__.load({
         }
         setContent(original)
         setError(null)
+        setFeedback(null)
         setMode('preview')
         setConfirmDiscard(false)
       }, [conflict, load, original])
 
+      const applySavedResult = useCallback((result, previousHash) => {
+        setOriginal(content)
+        setHash(typeof result.hash === 'string' && result.hash !== '' ? result.hash : previousHash)
+        setInfo(previous => (previous === null ? previous : {
+          ...previous,
+          exists: true,
+          editable: true,
+          size: result.size ?? previous.size,
+          mtimeMs: result.mtimeMs ?? previous.mtimeMs,
+        }))
+        setConflict(false)
+      }, [content])
+
       const save = useCallback(async (force) => {
         if (busyRef.current || tooLarge) return
-        setSaving(true)
+        busyRef.current = true
+        setBusyKind('save')
         setError(null)
+        setFeedback(null)
         setConflict(false)
         try {
           const payload = { action: 'skill.save', name: item.name, content, baseHash: hash }
@@ -2122,15 +2203,7 @@ window.__ModuleLoader__.load({
           const body = await postAction(payload)
           if (!aliveRef.current) return
           const result = body.result ?? {}
-          setOriginal(content)
-          setHash(typeof result.hash === 'string' && result.hash !== '' ? result.hash : hash)
-          setInfo(previous => (previous === null ? previous : {
-            ...previous,
-            exists: true,
-            editable: true,
-            size: result.size ?? previous.size,
-            mtimeMs: result.mtimeMs ?? previous.mtimeMs,
-          }))
+          applySavedResult(result, hash)
           setMode('preview')
           setConfirmDiscard(false)
           if (typeof onSaved === 'function') onSaved(result, body.inventory, item.name)
@@ -2139,23 +2212,78 @@ window.__ModuleLoader__.load({
           if (err?.code === 'CONFLICT') setConflict(true)
           else setError(err instanceof Error ? err.message : String(err))
         } finally {
-          if (aliveRef.current) setSaving(false)
+          if (aliveRef.current) setBusyKind(null)
+          busyRef.current = false
         }
-      }, [content, hash, item.name, onSaved, tooLarge])
+      }, [applySavedResult, content, hash, item.name, onSaved, tooLarge])
 
-      const footer = []
-      if (mode === 'edit' && editable) {
-        if (dirty) footer.push(h(Button, { key: 'discard', disabled: saving, onClick: discardEdits }, t('action.discard')))
-        footer.push(h(Button, {
-          key: 'save',
-          variant: 'primary',
-          disabled: saving || !dirty || tooLarge || phase !== 'ready',
-          onClick: () => { void save(false) },
-        }, saving ? t('action.saving') : t('action.save')))
-      } else if (editable) {
-        footer.push(h(Button, { key: 'edit', disabled: saving || phase !== 'ready', onClick: () => { setMode('edit'); setConfirmDiscard(false) } }, t('action.edit')))
-      }
-      footer.push(h(Button, { key: 'close', disabled: saving, onClick: requestClose, autofocus: true }, t('action.close')))
+      const saveCommit = useCallback(async () => {
+        if (busyRef.current || tooLarge || phase !== 'ready' || !editable) return
+        const dirtyNow = content !== original
+        busyRef.current = true
+        setBusyKind('commit')
+        setError(null)
+        setFeedback(null)
+        setConflict(false)
+        const name = item.name
+        let saved = null
+        try {
+          if (dirtyNow) {
+            try {
+              const body = await postAction({ action: 'skill.save', name, content, baseHash: hash })
+              if (!aliveRef.current) return
+              saved = body.result ?? {}
+              applySavedResult(saved, hash)
+              if (typeof onSaved === 'function') onSaved(saved, body.inventory, name, null)
+            } catch (err) {
+              if (!aliveRef.current) return
+              if (err?.code === 'CONFLICT') setConflict(true)
+              else setError(err instanceof Error ? err.message : String(err))
+              return
+            }
+          }
+          try {
+            const body = await postAction({ action: 'skill.commit', name })
+            if (!aliveRef.current) return
+            const result = body.result ?? {}
+            const notice = result.committed === true
+              ? { text: saved !== null ? t('notice.savedCommitted', { hash: result.hash ?? '' }) : t('notice.committed', { hash: result.hash ?? '' }), tone: 'success' }
+              : { text: saved !== null ? t('notice.savedNothingToCommit') : t('notice.nothingToCommit'), tone: 'success' }
+            setFeedback(notice)
+            setMode('preview')
+            setConfirmDiscard(false)
+            if (typeof onSaved === 'function') onSaved(result, body.inventory, name, notice)
+          } catch (err) {
+            if (!aliveRef.current) return
+            const detail = commitErrorText(err, t)
+            const notice = {
+              text: saved !== null ? t('error.commitAfterSave', { error: detail }) : t('error.commit', { error: detail }),
+              tone: 'error',
+            }
+            setFeedback(notice)
+            if (typeof onSaved === 'function') onSaved(null, undefined, name, notice)
+          }
+        } finally {
+          if (aliveRef.current) setBusyKind(null)
+          busyRef.current = false
+        }
+      }, [applySavedResult, content, editable, hash, item.name, onSaved, original, phase, t, tooLarge])
+
+      const footer = h(SkillContentActions, {
+        t,
+        mode,
+        editable,
+        dirty,
+        busy,
+        busyKind,
+        tooLarge,
+        phase,
+        onDiscard: discardEdits,
+        onSave: () => { void save(false) },
+        onSaveCommit: () => { void saveCommit() },
+        onEdit: () => { setMode('edit'); setFeedback(null); setConfirmDiscard(false) },
+        onClose: requestClose,
+      })
 
       return h(Modal, {
         title: `${t('dialog.content.title')} · ${item.name}`,
@@ -2163,22 +2291,22 @@ window.__ModuleLoader__.load({
         footer,
         wide: true,
         closeLabel: t('action.close'),
-        dismissible: !saving,
+        dismissible: !busy,
       },
         h('div', { className: 'skm-editor-meta' },
           h('div', { className: 'skm-seg', role: 'group', 'aria-label': t('dialog.content.title') },
             h('button', {
               type: 'button',
               className: `skm-seg-btn${mode === 'preview' ? ' skm-seg-on' : ''}`,
-              disabled: saving,
+              disabled: busy,
               onClick: () => { setMode('preview'); setConfirmDiscard(false) },
             }, t('action.preview')),
             h('button', {
               type: 'button',
               className: `skm-seg-btn${mode === 'edit' ? ' skm-seg-on' : ''}`,
-              disabled: saving || !editable,
+              disabled: busy || !editable,
               title: editable ? undefined : readOnlyTitle,
-              onClick: () => { setMode('edit'); setConfirmDiscard(false) },
+              onClick: () => { setMode('edit'); setFeedback(null); setConfirmDiscard(false) },
             }, t('action.edit')),
           ),
           dirty ? h('span', { className: 'skm-editor-dirty' }, '● ', t('editor.unsaved')) : null,
@@ -2192,21 +2320,22 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'skm-editor-path', title: info.path }, info.path)
           : null,
         h(ErrorNote, { text: phase === 'error' ? null : error }),
+        feedback !== null ? h(Banner, { tone: feedback.tone === 'error' ? 'error' : 'success' }, feedback.text) : null,
         conflict ? h('div', { className: 'skm-conflict', role: 'alert' },
           h('div', { className: 'skm-conflict-text' },
             h('strong', null, t('conflict.title')),
             h('span', null, t('conflict.body')),
           ),
           h('div', { className: 'skm-conflict-actions' },
-            h(Button, { disabled: saving, title: t('conflict.reloadHint'), onClick: () => { void load() } }, t('action.reload')),
-            h(Button, { variant: 'primary', disabled: saving || tooLarge, onClick: () => { void save(true) } }, t('action.overwrite')),
+            h(Button, { disabled: busy, title: t('conflict.reloadHint'), onClick: () => { void load() } }, t('action.reload')),
+            h(Button, { variant: 'primary', disabled: busy || tooLarge, onClick: () => { void save(true) } }, t('action.overwrite')),
           ),
         ) : null,
         confirmDiscard ? h(Banner, {
           tone: 'warn',
           action: h(React.Fragment, null,
-            h(Button, { disabled: saving, onClick: () => setConfirmDiscard(false) }, t('editor.keepEditing')),
-            h(Button, { variant: 'danger', disabled: saving, onClick: () => { setConfirmDiscard(false); onClose() } }, t('editor.discardAndClose')),
+            h(Button, { disabled: busy, onClick: () => setConfirmDiscard(false) }, t('editor.keepEditing')),
+            h(Button, { variant: 'danger', disabled: busy, onClick: () => { setConfirmDiscard(false); onClose() } }, t('editor.discardAndClose')),
           ),
         }, t('editor.discardBody')) : null,
         phase === 'loading'
@@ -2224,7 +2353,7 @@ window.__ModuleLoader__.load({
                   value: content,
                   spellCheck: false,
                   'aria-label': `${item.name} · ${t('action.edit')}`,
-                  onChange: (event) => { setContent(event.target.value); setError(null) },
+                  onChange: (event) => { setContent(event.target.value); setError(null); setFeedback(null) },
                 })
                 : h('article', { className: 'skm-preview', 'data-skm-preview': 'true', 'aria-label': `${item.name} · ${t('action.preview')}` },
                   content.trim() === '' ? h('p', { className: 'skm-md-empty' }, t('editor.empty')) : renderSkillMarkdown(content)),
@@ -2275,7 +2404,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (notice === null) return undefined
-        const timer = setTimeout(() => setNotice(null), 3600)
+        const timer = setTimeout(() => setNotice(null), notice.tone === 'error' ? 6000 : 3600)
         return () => clearTimeout(timer)
       }, [notice])
 
@@ -2457,18 +2586,24 @@ window.__ModuleLoader__.load({
           : null))
       }, [])
 
-      const handleContentSaved = useCallback((result, inventory, name) => {
-        if (inventory !== undefined && inventory !== null) {
+      const handleContentSaved = useCallback((result, inventory, name, notice) => {
+        if (inventory === null) {
+          void load(true).catch(() => {})
+        } else if (inventory !== undefined) {
           store.applyInventory(inventory)
           const fresh = inventory.skills.find(skill => skill.name === name)
             ?? inventory.archived.find(record => record.name === name)
           if (fresh !== undefined) {
             setDialog(previous => (previous !== null && previous.kind === 'content' ? { kind: 'content', item: fresh } : previous))
           }
-        } else {
-          void load(true).catch(() => {})
         }
-        setNotice({ text: t('notice.saved', { name }), at: Date.now() })
+        if (notice !== null) {
+          setNotice({
+            text: notice?.text ?? t('notice.saved', { name }),
+            tone: notice?.tone === 'error' ? 'error' : 'success',
+            at: Date.now(),
+          })
+        }
       }, [load, t])
 
       const refreshStats = useCallback(async () => {
@@ -2746,7 +2881,7 @@ window.__ModuleLoader__.load({
         banners.push(h(Banner, { key: 'action-error', tone: 'error' }, t('banner.actionError', { error: actionError })))
       }
       if (notice !== null) {
-        banners.push(h(Banner, { key: 'notice', tone: 'success' }, notice.text))
+        banners.push(h(Banner, { key: 'notice', tone: notice.tone === 'error' ? 'error' : 'success' }, notice.text))
       }
 
       /* ---- body --------------------------------------------------------- */
@@ -3432,6 +3567,8 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         ConfirmDeleteDialog,
         CategoryManagerDialog,
         SkillContentDialog,
+        SkillContentActions,
+        commitErrorText,
         renderSkillMarkdown,
         slashCommandFor,
         copyTextToClipboard,

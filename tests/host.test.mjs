@@ -70,6 +70,10 @@ const {
   hashText,
   handleContent,
   actionSkillSave,
+  GIT_COMMIT_TIMEOUT_MS,
+  resolveCommitGitBinary,
+  gitCommitDetail,
+  commitSkillFile,
 } = __test
 
 /* ------------------------------------------------------------------------- */
@@ -1119,6 +1123,12 @@ test('the host routes serve catalog, statistics and refresh end to end', async (
   // Forced overwrite is accepted when the user confirms the conflict.
   const forced = await postAction({ action: 'skill.save', name: 'alpha', content: updated, baseHash: read.hash, force: true })
   assert.equal(forced.ok, true)
+  // Save-and-commit goes through the same action route; a skill outside any
+  // Git repository reports NOT_A_GIT_REPO without touching the file.
+  const commitNoRepo = await postAction({ action: 'skill.commit', name: 'alpha' })
+  assert.equal(commitNoRepo.ok, false)
+  assert.equal(commitNoRepo.code, 'NOT_A_GIT_REPO')
+  assert.equal(await readFile(join(skillDir, 'SKILL.md'), 'utf8'), updated)
   const missingContent = await content(new Request(`http://localhost${CONTENT_ROUTE}?name=nope`))
   assert.equal(missingContent.status, 404)
   const missingContentBody = await missingContent.json()
@@ -1289,4 +1299,254 @@ test('full text: package, archived, virtual and oversized skills follow the read
   )
   assert.equal(await readFile(flatFile, 'utf8'), next)
   assert.deepEqual((await readdir(flatRoot)).filter(entry => entry.includes('.tmp')), [])
+})
+
+/* ------------------------------------------------------------------------- */
+/* save-and-commit: skill.commit                                             */
+/* ------------------------------------------------------------------------- */
+
+function repoGit(repo, args) {
+  return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim()
+}
+
+function initTestRepo(repo) {
+  repoGit(repo, ['init', '-q', '-b', 'main'])
+  repoGit(repo, ['config', 'user.name', 'tester'])
+  repoGit(repo, ['config', 'user.email', 'tester@example.com'])
+  repoGit(repo, ['config', 'commit.gpgsign', 'false'])
+  repoGit(repo, ['config', 'core.autocrlf', 'false'])
+}
+
+function commitCtx(skills) {
+  return {
+    skills: { snapshot: async () => ({ skills, complete: true }) },
+    get(service) {
+      if (service === 'agents') return { list: () => [] }
+      return undefined
+    },
+  }
+}
+
+async function rejectedCommit(promise) {
+  try {
+    await promise
+  } catch (error) {
+    return error
+  }
+  throw new Error('expected the commit to be rejected')
+}
+
+test('commit stages and commits only the target skill file and preserves other pending changes', async () => {
+  const repo = await mkdtemp(join(scratch, 'commit-repo-'))
+  initTestRepo(repo)
+  await writeFile(join(repo, '.gitignore'), 'skills/ignored/\n', 'utf8')
+  await writeFile(join(repo, 'other.txt'), 'one\n', 'utf8')
+  repoGit(repo, ['add', '.gitignore', 'other.txt'])
+  repoGit(repo, ['commit', '-qm', 'init'])
+  const alphaDir = join(repo, 'skills', 'alpha')
+  const ignoredDir = join(repo, 'skills', 'ignored')
+  await mkdir(alphaDir, { recursive: true })
+  await mkdir(ignoredDir, { recursive: true })
+  const alphaFile = join(alphaDir, 'SKILL.md')
+  const ignoredFile = join(ignoredDir, 'SKILL.md')
+  await writeFile(alphaFile, '# Alpha v1\n', 'utf8')
+  repoGit(repo, ['add', 'skills/alpha/SKILL.md'])
+  repoGit(repo, ['commit', '-qm', 'add alpha'])
+  // v2 of the tracked skill file, another staged file and an untracked file.
+  await writeFile(alphaFile, '# Alpha v2\n', 'utf8')
+  await writeFile(ignoredFile, '# Ignored\n', 'utf8')
+  await writeFile(join(repo, 'other.txt'), 'two\n', 'utf8')
+  await writeFile(join(repo, 'untracked.txt'), 'loose\n', 'utf8')
+  repoGit(repo, ['add', 'other.txt'])
+  const headBefore = repoGit(repo, ['rev-parse', 'HEAD'])
+
+  const ctx = commitCtx([
+    { name: 'alpha', description: 'a', source: 'user-dsh', provider: 'filesystem', path: alphaFile, invocation: {} },
+    { name: 'ignored', description: 'i', source: 'user-dsh', provider: 'filesystem', path: ignoredFile, invocation: {} },
+  ])
+  const config = normalizeConfig({})
+  const state = normalizeState({ version: 3, categories: [], assignments: {} })
+  const result = await commitSkillFile(ctx, config, state, { name: 'alpha' })
+  assert.equal(result.committed, true)
+  assert.equal(result.reason, 'committed')
+  assert.equal(result.relativePath, 'skills/alpha/SKILL.md')
+  assert.equal(result.repoRoot, repo)
+  assert.equal(result.message, 'docs: 更新 skills/alpha/SKILL.md')
+  assert.match(result.hash, /^[0-9a-f]{4,}$/)
+  assert.notEqual(repoGit(repo, ['rev-parse', 'HEAD']), headBefore)
+  assert.equal(repoGit(repo, ['show', '--name-only', '--format=', 'HEAD']), 'skills/alpha/SKILL.md')
+  assert.equal(repoGit(repo, ['show', 'HEAD:skills/alpha/SKILL.md']), '# Alpha v2')
+  // Other pending changes are untouched: other.txt stays staged, untracked.txt stays untracked.
+  const status = repoGit(repo, ['status', '--porcelain'])
+  assert.ok(status.includes('M  other.txt'), status)
+  assert.ok(status.includes('?? untracked.txt'), status)
+  // The ignored untracked file is not committed and stays out of the index.
+  assert.equal(repoGit(repo, ['ls-files', '--', 'skills/ignored/SKILL.md']), '')
+
+  const headAfter = repoGit(repo, ['rev-parse', 'HEAD'])
+  const clean = await commitSkillFile(ctx, config, state, { name: 'alpha' })
+  assert.deepEqual(clean, { committed: false, reason: 'clean', repoRoot: repo, relativePath: 'skills/alpha/SKILL.md' })
+  assert.equal(repoGit(repo, ['rev-parse', 'HEAD']), headAfter)
+})
+
+test('commit adds untracked skill files (also in an empty repository) and handles ignored, missing and non-repository files', async () => {
+  const repo = await mkdtemp(join(scratch, 'commit-new-'))
+  initTestRepo(repo)
+  await writeFile(join(repo, '.gitignore'), 'skills/ignored/\n', 'utf8')
+  const freshDir = join(repo, 'skills', 'fresh')
+  const ignoredDir = join(repo, 'skills', 'ignored')
+  await mkdir(freshDir, { recursive: true })
+  await mkdir(ignoredDir, { recursive: true })
+  const freshFile = join(freshDir, 'SKILL.md')
+  const ignoredFile = join(ignoredDir, 'SKILL.md')
+  await writeFile(freshFile, '# Fresh\n', 'utf8')
+  await writeFile(ignoredFile, '# Nope\n', 'utf8')
+  const skills = [
+    { name: 'fresh', description: 'f', source: 'user-dsh', provider: 'filesystem', path: freshFile, invocation: {} },
+    { name: 'ignored', description: 'i', source: 'user-dsh', provider: 'filesystem', path: ignoredFile, invocation: {} },
+  ]
+  const ctx = commitCtx(skills)
+  const config = normalizeConfig({})
+  const state = normalizeState({ version: 3, categories: [], assignments: {} })
+
+  // Unborn HEAD (no commits yet) + untracked, non-ignored skill file.
+  const first = await commitSkillFile(ctx, config, state, { name: 'fresh' })
+  assert.equal(first.committed, true)
+  assert.equal(first.message, 'docs: 新增 skills/fresh/SKILL.md')
+  assert.equal(repoGit(repo, ['show', '--name-only', '--format=', 'HEAD']), 'skills/fresh/SKILL.md')
+  assert.equal(repoGit(repo, ['show', 'HEAD:skills/fresh/SKILL.md']), '# Fresh')
+
+  // Updating that now tracked file produces an update commit.
+  await writeFile(freshFile, '# Fresh v2\n', 'utf8')
+  const second = await commitSkillFile(ctx, config, state, { name: 'fresh' })
+  assert.equal(second.committed, true)
+  assert.equal(second.message, 'docs: 更新 skills/fresh/SKILL.md')
+  assert.equal(repoGit(repo, ['show', 'HEAD:skills/fresh/SKILL.md']), '# Fresh v2')
+
+  // Untracked + ignored is refused; the file stays on disk and out of the index.
+  const ignoredError = await rejectedCommit(commitSkillFile(ctx, config, state, { name: 'ignored' }))
+  assert.equal(ignoredError.status, 409)
+  assert.equal(ignoredError.code, 'GIT_IGNORED')
+  assert.equal(await readFile(ignoredFile, 'utf8'), '# Nope\n')
+  assert.equal(repoGit(repo, ['ls-files', '--', 'skills/ignored/SKILL.md']), '')
+
+  // File outside any repository.
+  const loose = await mkdtemp(join(scratch, 'commit-loose-'))
+  const looseFile = join(loose, 'SKILL.md')
+  await writeFile(looseFile, '# Loose\n', 'utf8')
+  const looseCtx = commitCtx([{ name: 'loose', description: 'l', source: 'user-dsh', provider: 'filesystem', path: looseFile, invocation: {} }])
+  const looseError = await rejectedCommit(commitSkillFile(looseCtx, config, state, { name: 'loose' }))
+  assert.equal(looseError.status, 409)
+  assert.equal(looseError.code, 'NOT_A_GIT_REPO')
+
+  // Missing instruction file.
+  const missingCtx = commitCtx([{ name: 'gone', description: 'g', source: 'user-dsh', provider: 'filesystem', path: join(repo, 'gone', 'SKILL.md'), invocation: {} }])
+  const missingError = await rejectedCommit(commitSkillFile(missingCtx, config, state, { name: 'gone' }))
+  assert.equal(missingError.status, 404)
+  assert.equal(missingError.code, 'NOT_FOUND')
+})
+
+test('commit keeps tracked skill files inside ignored directories committable and enforces read-only targets', async () => {
+  const repo = await mkdtemp(join(scratch, 'commit-ignored-tracked-'))
+  initTestRepo(repo)
+  // Both the directory and a file-level rule ignore the target; it is tracked via add -f.
+  await writeFile(join(repo, '.gitignore'), 'skills/hidden/\nskills/ignored/\n', 'utf8')
+  const hiddenDir = join(repo, 'skills', 'hidden')
+  const ignoredDir = join(repo, 'skills', 'ignored')
+  await mkdir(hiddenDir, { recursive: true })
+  await mkdir(ignoredDir, { recursive: true })
+  const hiddenFile = join(hiddenDir, 'SKILL.md')
+  const ignoredFile = join(ignoredDir, 'SKILL.md')
+  await writeFile(hiddenFile, '# Hidden v1\n', 'utf8')
+  await writeFile(ignoredFile, '# Ignored untracked\n', 'utf8')
+  await writeFile(join(repo, 'seed.txt'), 'seed\n', 'utf8')
+  repoGit(repo, ['add', '.gitignore', 'seed.txt'])
+  repoGit(repo, ['add', '-f', 'skills/hidden/SKILL.md'])
+  repoGit(repo, ['commit', '-qm', 'track ignored-dir skill'])
+  await writeFile(hiddenFile, '# Hidden v2\n', 'utf8')
+
+  // Also create a read-only package skill inside node_modules and an archived skill.
+  const pkgFile = join(repo, 'node_modules', 'demo-pkg', 'skills', 'packaged', 'SKILL.md')
+  await mkdir(dirname(pkgFile), { recursive: true })
+  await writeFile(pkgFile, '# Packaged\n', 'utf8')
+  const archivedDir = join(repo, 'skills', '_archived', 'oldie')
+  await mkdir(archivedDir, { recursive: true })
+  const archivedFile = join(archivedDir, 'SKILL.md')
+  await writeFile(archivedFile, '# Old\n', 'utf8')
+  const ctx = commitCtx([
+    { name: 'hidden', description: 'h', source: 'user-dsh', provider: 'filesystem', path: hiddenFile, invocation: {} },
+    { name: 'ignored', description: 'i', source: 'user-dsh', provider: 'filesystem', path: ignoredFile, invocation: {} },
+    { name: 'packaged', description: 'p', source: 'bundled', provider: 'filesystem', path: pkgFile, invocation: {} },
+    { name: 'synthetic', description: 's', source: 'runtime', provider: 'runtime', invocation: {} },
+  ])
+  const config = normalizeConfig({})
+  const state = normalizeState({
+    version: 3,
+    categories: [],
+    assignments: {},
+    archive: [{
+      id: 'a1', name: 'oldie', kind: 'bundle', root: join(repo, 'skills'),
+      path: join(repo, 'skills', 'oldie', 'SKILL.md'), archivePath: archivedDir,
+      description: '', whenToUse: '', source: 'user-dsh', provider: 'filesystem',
+      restoreTo: join(repo, 'skills', 'oldie'), linkedFrom: [], archivedAt: 1, mtimeMs: 1, size: 8,
+    }],
+  })
+
+  const result = await commitSkillFile(ctx, config, state, { name: 'hidden' })
+  assert.equal(result.committed, true)
+  assert.equal(result.message, 'docs: 更新 skills/hidden/SKILL.md')
+  assert.equal(repoGit(repo, ['show', 'HEAD:skills/hidden/SKILL.md']), '# Hidden v2')
+  // The untracked ignored sibling is still refused.
+  const ignoredError = await rejectedCommit(commitSkillFile(ctx, config, state, { name: 'ignored' }))
+  assert.equal(ignoredError.code, 'GIT_IGNORED')
+  // Read-only / archived / virtual targets are rejected before touching git.
+  const roError = await rejectedCommit(commitSkillFile(ctx, config, state, { name: 'packaged' }))
+  assert.equal(roError.status, 403)
+  assert.equal(roError.code, 'READ_ONLY')
+  const archiveError = await rejectedCommit(commitSkillFile(ctx, config, state, { name: 'oldie' }))
+  assert.equal(archiveError.status, 409)
+  assert.equal(archiveError.code, 'READ_ONLY')
+  const virtualError = await rejectedCommit(commitSkillFile(ctx, config, state, { name: 'synthetic' }))
+  assert.equal(virtualError.status, 409)
+  assert.equal(virtualError.code, 'NOT_EDITABLE')
+})
+
+test('commit reports unresolved merge conflicts and resolves the git binary from config or environment', async () => {
+  const repo = await mkdtemp(join(scratch, 'commit-conflict-'))
+  initTestRepo(repo)
+  await writeFile(join(repo, 'seed.txt'), 'seed\n', 'utf8')
+  const skillDir = join(repo, 'skills', 'alpha')
+  await mkdir(skillDir, { recursive: true })
+  const skillFile = join(skillDir, 'SKILL.md')
+  await writeFile(skillFile, '# Base\n', 'utf8')
+  repoGit(repo, ['add', 'seed.txt', 'skills/alpha/SKILL.md'])
+  repoGit(repo, ['commit', '-qm', 'base'])
+  repoGit(repo, ['checkout', '-qb', 'side'])
+  await writeFile(skillFile, '# Side\n', 'utf8')
+  repoGit(repo, ['commit', '-qam', 'side'])
+  repoGit(repo, ['checkout', '-q', 'main'])
+  await writeFile(skillFile, '# Main\n', 'utf8')
+  repoGit(repo, ['commit', '-qam', 'main'])
+  try {
+    repoGit(repo, ['merge', 'side'])
+  } catch {
+    // expected merge conflict
+  }
+  const ctx = commitCtx([{ name: 'alpha', description: 'a', source: 'user-dsh', provider: 'filesystem', path: skillFile, invocation: {} }])
+  const state = normalizeState({ version: 3, categories: [], assignments: {} })
+  const error = await rejectedCommit(commitSkillFile(ctx, normalizeConfig({}), state, { name: 'alpha' }))
+  assert.equal(error.status, 409)
+  assert.equal(error.code, 'GIT_UNMERGED')
+
+  assert.equal(await resolveCommitGitBinary({ gitPath: 'D:/custom/git.exe' }), 'D:/custom/git.exe')
+  const previous = process.env.DSH_GIT_PATH
+  try {
+    process.env.DSH_GIT_PATH = 'D:/env/git.exe'
+    assert.equal(await resolveCommitGitBinary({}), 'D:/env/git.exe')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_GIT_PATH
+    else process.env.DSH_GIT_PATH = previous
+  }
+  assert.equal(GIT_COMMIT_TIMEOUT_MS, 60000)
+  assert.equal(gitCommitDetail({ stderr: 'hint: ignore me\nfatal: boom happened\n', stdout: '', spawnError: null, failure: '' }), 'boom happened')
 })

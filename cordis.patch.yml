@@ -16,6 +16,6 @@
     - id: skill-manager
       name: '@JSH-BITSAE/dsh-skill-manager'
       config:
-        rev: 14
+        rev: 15
         catalogCacheTtlMs: 1500
         maxAgents: 8

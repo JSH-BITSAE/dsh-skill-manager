@@ -18,7 +18,7 @@ DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部
   因此归档后 DSH 不会在系统提示的技能目录里列出它，`skill` 工具也无法加载它；下一次目录刷新即生效。
 - **已归档**：单独窗口列出归档项，可**恢复**（移回原位）或**彻底删除**（删除已归档的文件，需输入技能名确认）。
 - **全文预览与编辑**：详情弹窗底部「全文」打开指令文件（`SKILL.md` 或扁平 `.md`）——默认用轻量 Markdown 渲染预览，
-  切到「编辑」可改全文并保存；版本校验防止覆盖别处的修改，只读技能与归档技能只能预览。
+  切到「编辑」可改全文并保存，或「保存并提交」把该文件提交到它所在的 Git 仓库；版本校验防止覆盖别处的修改，只读技能与归档技能只能预览。
 - **创建与修改记录 + git 状态**：详情弹窗里按需加载（不拖慢列表）——
   - 技能自身的创建时间、最近修改时间、目录里最近变动的文件（最多 8 个，按 mtime）；
   - 若技能所在目录在 git 仓库里：仓库、分支（或游离 HEAD）、**该技能路径**的未提交项与仓库整体未提交项、最近 6 条**触碰该技能的提交**（时间 + 摘要 + 短 hash）；
@@ -87,6 +87,7 @@ dsh plugin --profile web add "link:<本仓库路径>"
 - junction / 符号链接技能（例如 `data\skills\web-research-*` 指向 `skills-src`）：归档移动真实目录，链接暂时失效；
   「彻底删除」时会自动清理失效链接，恢复后链接重新生效。
 - 单个技能的失败不会影响列表读取；状态文件损坏时面板照常列出技能，并在顶部给出提示。
+- 「保存并提交」只提交目标指令文件本身：不 push、不 init、不改 Git 配置、不绕过 hooks、不代填 Git 身份；提交失败不会回滚已经成功写入磁盘的保存；同仓库其他文件保持原有暂存/未暂存状态。
 
 ## 分类（可编辑 + 智能分类）
 
@@ -113,7 +114,7 @@ dsh plugin --profile web add "link:<本仓库路径>"
   只有带独立指令文件的技能显示「全文」：目录包读 `<技能目录>/SKILL.md`，扁平技能读 `<根目录>/<name>.md`；运行时虚拟技能没有文件，不显示入口。
 - **全文弹窗**：标题 `技能全文 · <技能名>`，元信息行有「预览 / 编辑」分段控件、未保存标记、字符数 / 行数 / 字节数，下一行显示指令文件路径。
   - **预览**：内置轻量 Markdown 渲染，支持标题、段落、有序/无序列表、引用、围栏代码、分隔线、GFM 表格、行内代码、`**粗体**` 与 `http(s)://` / `mailto:` 链接（其他链接按原文显示，不生成可点击的 `javascript:` 等地址）；原始 HTML 按字面文本显示。
-  - **编辑**：等宽字体 textarea；有改动后出现「● 未保存」与「放弃修改」「保存」；保存成功回到预览并刷新清单（触发提示「已保存『技能名』」）。随后关闭全文弹窗回到详情时，创建/修改记录与来源信息重新读取。
+  - **编辑**：等宽字体 textarea；有改动后出现「● 未保存」与「放弃修改」，「保存」为普通描边按钮、「保存并提交」为主按钮（强调色）；两个按钮在任一动作进行时都禁用，且只有正在执行的那个显示进行中文案（「保存中…」/「保存并提交中…」）。单独点「保存」成功回到预览并刷新清单（提示「已保存『技能名』」）；「保存并提交」的规则见下节。随后关闭全文弹窗回到详情时，创建/修改记录与来源信息重新读取。
   - **未保存保护**：有未保存修改时点关闭（或 `Esc`）不会直接丢弃，先在弹窗内询问「继续编辑 / 放弃并关闭」；只读技能的分段「编辑」按钮禁用，悬停提示原因（包内/内置只读，或已归档需先恢复）。
 - **可写范围**：只有当前活动的、可归档的文件系统技能（用户技能根 / 自定义根，且不在 `node_modules` 内）。请求只携带技能名，服务端经实时技能清单解析出指令文件路径，并再次校验路径位于该技能根内、非 `node_modules`；已归档、`node_modules` 包内技能、虚拟技能一律拒绝写入。
 - **版本校验保存**：读取时服务端返回内容与 `hash`（`sha256` 前 32 位十六进制）。保存必须带打开时的 `baseHash`；磁盘内容若已被别处改动则返回 `409 CONFLICT`，文件保持不变。界面在弹窗内显示冲突横幅：
@@ -121,6 +122,29 @@ dsh plugin --profile web add "link:<本仓库路径>"
   - 「强制覆盖」：带 `force: true` 再次提交，用当前编辑内容覆盖磁盘内容（需用户在横幅上明确点按）。
 - **限制与写入**：单文件读写上限 512 KB（`MAX_CONTENT_BYTES`，读取超限返回 `413 TOO_LARGE`，编辑超限时保存按钮禁用并标红提示）；写入走「同目录临时文件 + rename」原子替换，rename 被占用时退回直接重写并清理临时文件；保存后清空历史缓存，重新扫描清单。
 - **接口**：`GET /api/skill-manager/content?name=<技能名>` 返回 `{ ok, exists, editable, reason, archived, kind, path, root, content, hash, size, mtimeMs, maxBytes }`（`reason` 为 `''` / `readonly` / `archived` / `virtual` / `missing`）；保存通过既有动作路由 `POST /api/skill-manager/action` 的 `{ action: "skill.save", name, content, baseHash, force? }`，成功返回 `{ result: { name, path, size, mtimeMs, hash }, inventory }`。
+
+### 保存并提交（Git）
+
+编辑态动作区并列「保存」与「保存并提交」（主按钮），仅对可写技能（活动、可归档的文件系统技能）显示：
+
+| 场景 | 行为 | 提示 |
+|---|---|---|
+| 有未保存修改且可提交 | 先 `skill.save`（版本校验 + 原子写），成功后立刻 `skill.commit` 同一文件 | `已保存并提交 <短哈希>` |
+| 有未保存修改、保存后相对 HEAD 无差异 | 保存成功，不产生空提交 | `已保存 · 没有需要提交的更改` |
+| 无未保存修改、文件相对 HEAD 有改动或未跟踪 | 直接 `skill.commit` | `已提交 <短哈希>` |
+| 无未保存修改、相对 HEAD 无差异 | 不产生提交，HEAD 不变 | `没有需要提交的更改` |
+| 保存时版本冲突（409 `CONFLICT`） | 不写盘、**不进入提交**，显示原有冲突横幅（重新载入 / 强制覆盖） | 冲突横幅 |
+| 保存成功但不在 Git 仓库（409 `NOT_A_GIT_REPO`） | 文件保持已保存，弹窗保留在编辑态可重试 | `已保存，但提交失败：该文件不在 Git 仓库中` |
+| 保存成功但未跟踪且被忽略（409 `GIT_IGNORED`） | 文件保持已保存 | `已保存，但提交失败：该文件被 .gitignore 忽略` |
+| 其它提交失败（500 `GIT_FAILED` / 503 `GIT_UNAVAILABLE` / 409 `GIT_UNMERGED`） | 文件保持已保存，弹窗保留可重试 | `已保存，但提交失败：<原因>` / `提交失败：<原因>` |
+
+- **接口**：`POST /api/skill-manager/action` 的 `{ action: "skill.commit", name }`。只带技能名，服务端经实时目录解析出指令文件路径，并沿用与保存相同的可写判定（活动、可归档、文件位于技能根内且非 `node_modules`）；归档、包内只读、虚拟技能分别返回 `409 READ_ONLY` / `403 READ_ONLY` / `409 NOT_EDITABLE`。
+- **返回**：成功 `{ result: { committed: true, reason: "committed", hash, message, repoRoot, relativePath }, inventory }`；无改动 `{ result: { committed: false, reason: "clean", repoRoot, relativePath }, inventory }`；失败沿用 `{ ok:false, code, error }`：`404 NOT_FOUND`、`409 NOT_A_GIT_REPO`、`409 GIT_IGNORED`、`409 GIT_UNMERGED`、`503 GIT_UNAVAILABLE`、`500 GIT_FAILED`。客户端把 `NOT_A_GIT_REPO` / `GIT_IGNORED` / `GIT_UNAVAILABLE` 映射为固定文案，其他错误透传 git 摘要（首条非 `hint:` 行、去 `fatal:` 前缀、最多 300 字）。
+- **只提交该文件**：`git -C <仓库> status --porcelain=v1 --untracked-files=all -- <相对路径>` 检测改动，`git add -- <相对路径>` / 已跟踪文件用 `git add -f -- <相对路径>`，再用 `git commit -m "docs: 更新 <相对路径>" -- <相对路径>`（未跟踪新文件为 `docs: 新增 <相对路径>`）执行**路径限定的 partial commit**；同仓库其它已暂存/未暂存的改动不会被带入，也不会被清掉。相对路径统一用正斜杠，相对于 git 仓库根目录。
+- **已跟踪但位于被忽略目录**：先用 `git ls-files --error-unmatch -- <路径>` 以索引判定是否已跟踪；未跟踪的才做 `git check-ignore --quiet`（命中 → `GIT_IGNORED`，不写索引），已跟踪的跳过忽略检查并在 `add` 时加 `-f`（祖先目录被 `.gitignore` 忽略时普通 `add` 也会拒绝）。
+- **不做的操作**：不 `git push`、不 `git init`、不改任何 Git 配置、不绕过 hooks；不代填 `user.name` / `user.email`，身份缺失就报 `GIT_FAILED`。hooks 正常执行，单次 git 调用超时 **60 秒**（`GIT_COMMIT_TIMEOUT_MS`）；超时、签名失败、索引锁冲突等以 `GIT_FAILED` 返回 git 摘要。仓库里没有 `.git` 时只提示「该文件不在 Git 仓库中」，不会自动初始化。
+- **git 可执行文件与隔离**：按 `config.gitPath` → 环境变量 `DSH_GIT_PATH` → PATH 中的 `git` → 常见安装路径探测；用 `execFile` 直接传参数（不经过 shell），路径参数前加 `--`；环境设置 `GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`，并清除继承的 `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` / `GIT_COMMON_DIR` / `GIT_OBJECT_DIRECTORY` / `GIT_ALTERNATE_OBJECT_DIRECTORIES` / `GIT_NAMESPACE` / `GIT_PREFIX`。
+- **刷新**：保存或提交成功后通过父级回调刷新清单与弹窗条目；提交后历史/详情缓存清空，重新打开详情能看到新提交。
 
 ## 会话里的 `/` 菜单分组
 
@@ -191,6 +215,7 @@ $DSH_HOME/skills/
 | `statsScanBudgetMs` | 20000 | 单轮统计扫描的时间预算，超时下次继续 |
 | `gitTimeoutMs` | 6000 | 单条 git 命令超时（详情里的创建/修改记录） |
 | `historyCacheTtlMs` | 20000 | 单个技能的创建/修改记录缓存时间 |
+| `gitPath` | `''` | 「保存并提交」使用的 git 可执行文件；留空则依次用 `DSH_GIT_PATH`、PATH 中的 `git` 与常见安装位置 |
 | `rev` | — | 改大一个数即可让 loader 热重载本行（Host 重新 import、Client 重取 bundle） |
 
 ## 停用 / 卸载
@@ -221,6 +246,7 @@ $DSH_HOME/skills/
 - 全文预览/编辑只针对技能的指令文件（`SKILL.md` 或扁平 `.md`），不提供技能目录里其他脚本、参考文件的编辑；不重写 frontmatter，修改元数据（如 `description`）需自行保持 YAML 格式正确。
 - `/` 菜单分组是纯客户端包装：只作用于 Web 会话输入框的技能候选，不改变宿主 `skills/list` 的返回顺序，也不影响 TUI/ACP 等其它入口；DSH 改动内置 source 约定时会自动退回官方平铺列表。
 - 指令文件超过 512 KB 时不能预览或编辑；预览为轻量渲染，不执行 Markdown 内嵌 HTML，也不渲染 LaTeX 数学公式。
+- 「保存并提交」只对当前活动的可写技能生效；提交信息固定为 `docs: 更新 <仓库内相对路径>` / `docs: 新增 <仓库内相对路径>`，不提供自定义提交信息输入；目标路径同时被多个 Git 仓库覆盖（嵌套仓库/子模块）时以 `git rev-parse --show-toplevel` 向上找到的第一个仓库为准；钩子运行时间计入 60 秒超时。
 - 统计以会话日志为准；日志出现前的技能使用无法回溯（本来就没有记录）。
 - 首次统计需要几秒（后台进行，不阻塞对话）；期间列表里的加载次数先显示旧的/空的。
 - 统计会包含子智能体会话与已归档会话里的加载。
@@ -231,8 +257,8 @@ $DSH_HOME/skills/
 ```powershell
 node --check index.js
 node --check client.js
-node --test tests/host.test.mjs      # 分类、目录布局、归档→恢复→删除、多帧 zstd 统计、增量追加、全文读取与版本校验保存
-node --test tests/client.test.mjs    # 真实 client bundle 的 React 服务端渲染冒烟测试（含全文弹窗、Markdown 预览渲染）
+node --test tests/host.test.mjs      # 分类、目录布局、归档→恢复→删除、多帧 zstd 统计、增量追加、全文读取与版本校验保存、skill.commit 提交矩阵
+node --test tests/client.test.mjs    # 真实 client bundle 的 React 服务端渲染冒烟测试（含全文弹窗、预览/编辑/保存并提交按钮、Markdown 预览渲染）
 ```
 
 `tests/client.test.mjs` 从 `..\dsh-native-memory-ui\tests\runtime` 借 React 18；没有它时该测试自动跳过。
