@@ -29,6 +29,14 @@ DSH Web 的侧栏入口 + 全屏面板，用来集中查看和管理本机全部
   - 汇总 成功加载 / 尝试 / 失败 / 模型 / 用户、用过的技能数、涉及会话、近 14 天趋势、加载排行、最近加载、按工作区分布；
   - 每个技能详情里也有自己的 14 天趋势、最近记录与工作区分布。
 
+## 截图
+
+![技能管理：技能列表与分类分组](assets/screenshots/01-skills-list.png)
+
+![技能管理：使用统计](assets/screenshots/02-usage-statistics.png)
+
+![技能管理：管理类别](assets/screenshots/03-manage-categories.png)
+
 ## 安装
 
 要求：DSH 0.3.0 或更新（Web profile）。
