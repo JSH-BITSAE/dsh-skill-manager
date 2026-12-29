@@ -71,6 +71,7 @@ const {
   SkillContentDialog,
   SkillContentActions,
   commitErrorText,
+  actionNotice,
   renderSkillMarkdown,
   slashCommandFor,
   groupSkillCandidates,
@@ -810,6 +811,7 @@ test('dictionaries cover the full-text editor keys in both languages', () => {
     'action.saveCommit', 'action.savingCommit', 'notice.savedCommitted', 'notice.committed',
     'notice.savedNothingToCommit', 'notice.nothingToCommit', 'error.commit', 'error.commitAfterSave',
     'error.commitNotRepo', 'error.commitIgnored', 'error.commitNoGit',
+    'notice.readmeSuffix', 'notice.readmeFailedSuffix', 'notice.gitSuffix', 'notice.gitFailedSuffix',
   ]
   for (const key of keys) {
     assert.equal(typeof dictionaries.zh[key], 'string', `zh: ${key}`)
@@ -1207,4 +1209,44 @@ test('commit error text maps known codes and passes other messages through', () 
   assert.equal(t('error.commitAfterSave', { error: 'boom' }), '已保存，但提交失败：boom')
   assert.equal(t('notice.savedCommitted', { hash: 'abc1234' }), '已保存并提交 abc1234')
   assert.equal(dictionaries.en['action.saveCommit'], 'Save & commit')
+})
+
+test('archive / restore / delete notices report README sync and Git commit results', () => {
+  const zh = translator(dictionaries.zh)
+  const en = translator(dictionaries.en)
+
+  const archived = actionNotice(zh, 'notice.archived', { name: 'demo' }, {
+    readme: { updated: true },
+    git: { committed: true, reason: 'committed', hash: 'abc1234' },
+  })
+  assert.equal(archived.text, '已归档「demo」，可在「已归档」中恢复，README 已更新，已提交 abc1234')
+  assert.equal(archived.tone, 'success')
+
+  const restored = actionNotice(en, 'notice.restored', { name: 'demo' }, { readme: { updated: true } })
+  assert.equal(restored.text, 'Restored "demo", README updated')
+  assert.equal(restored.tone, 'success')
+
+  const gitFailed = actionNotice(zh, 'notice.archived', { name: 'demo' }, {
+    readme: { updated: true },
+    git: { committed: false, reason: 'failed', error: 'boom' },
+  })
+  assert.equal(gitFailed.text, '已归档「demo」，可在「已归档」中恢复，README 已更新，Git 提交失败：boom')
+  assert.equal(gitFailed.tone, 'error')
+
+  const readmeFailed = actionNotice(zh, 'notice.restored', { name: 'demo' }, {
+    readme: { updated: false, reason: 'error', error: 'EACCES' },
+  })
+  assert.equal(readmeFailed.text, '已恢复「demo」，README 更新失败：EACCES')
+  assert.equal(readmeFailed.tone, 'error')
+
+  const skipped = actionNotice(zh, 'notice.archived', { name: 'demo' }, {
+    readme: { updated: false, reason: 'missing' },
+    git: { committed: false, reason: 'not-a-repo' },
+  })
+  assert.equal(skipped.text, '已归档「demo」，可在「已归档」中恢复')
+  assert.equal(skipped.tone, 'success')
+
+  const deleted = actionNotice(zh, 'notice.deleted', { name: 'demo' }, { readme: { updated: true } })
+  assert.equal(deleted.text, '已彻底删除「demo」，README 已更新')
+  assert.equal(deleted.tone, 'success')
 })

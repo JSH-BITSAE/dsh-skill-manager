@@ -263,6 +263,10 @@ window.__ModuleLoader__.load({
       'notice.archived': '已归档「{name}」，可在「已归档」中恢复',
       'notice.restored': '已恢复「{name}」',
       'notice.deleted': '已彻底删除「{name}」',
+      'notice.readmeSuffix': '，README 已更新',
+      'notice.readmeFailedSuffix': '，README 更新失败：{error}',
+      'notice.gitSuffix': '，已提交 {hash}',
+      'notice.gitFailedSuffix': '，Git 提交失败：{error}',
       'meta.source': '来源',
       'meta.sourceRoot': '来源根目录',
       'meta.package': '软件包',
@@ -523,6 +527,10 @@ window.__ModuleLoader__.load({
       'notice.archived': 'Archived "{name}"; restore it from the Archived tab',
       'notice.restored': 'Restored "{name}"',
       'notice.deleted': 'Deleted "{name}" permanently',
+      'notice.readmeSuffix': ', README updated',
+      'notice.readmeFailedSuffix': ', README update failed: {error}',
+      'notice.gitSuffix': ', committed {hash}',
+      'notice.gitFailedSuffix': ', Git commit failed: {error}',
       'meta.source': 'Source',
       'meta.sourceRoot': 'Source root',
       'meta.package': 'Package',
@@ -2056,6 +2064,25 @@ window.__ModuleLoader__.load({
       return error instanceof Error ? error.message : String(error)
     }
 
+    /** Compose the result notice for archive / restore / delete actions. */
+    function actionNotice(t, baseKey, params, result) {
+      let text = t(baseKey, params)
+      let tone = 'success'
+      const readme = result?.readme
+      if (readme?.updated === true) text += t('notice.readmeSuffix')
+      else if (readme?.reason === 'error') {
+        text += t('notice.readmeFailedSuffix', { error: readme.error ?? '' })
+        tone = 'error'
+      }
+      const git = result?.git
+      if (git?.committed === true) text += t('notice.gitSuffix', { hash: git.hash ?? '' })
+      else if (git !== undefined && git !== null && ['failed', 'unavailable', 'ignored', 'unmerged', 'outside-repo'].includes(git.reason)) {
+        text += t('notice.gitFailedSuffix', { error: git.error ?? git.reason })
+        tone = 'error'
+      }
+      return { text, tone }
+    }
+
     /**
      * Footer actions of the full-text dialog: Discard (when dirty) → Save →
      * Save & commit (primary) → Close. Only the running action shows its
@@ -2537,7 +2564,12 @@ window.__ModuleLoader__.load({
           const body = await postAction(payload)
           if (body?.inventory !== undefined && body.inventory !== null) store.applyInventory(body.inventory)
           else void load(true).catch(() => {})
-          if (successKey !== undefined) setNotice({ text: t(successKey, params), at: Date.now() })
+          if (successKey !== undefined) {
+            const built = typeof successKey === 'function'
+              ? successKey(body?.result ?? {}, body)
+              : { text: t(successKey, params), tone: 'success' }
+            setNotice({ text: built.text, tone: built.tone === 'error' ? 'error' : 'success', at: Date.now() })
+          }
           setDialog(null)
           return true
         } catch (error) {
@@ -2561,8 +2593,12 @@ window.__ModuleLoader__.load({
       const confirmArchive = useCallback(() => {
         if (dialog === null || dialog.kind !== 'archive') return
         const item = dialog.item
-        void runAction(`archive:${item.name}`, { action: 'skill.archive', name: item.name }, 'notice.archived', { name: item.name })
-      }, [dialog, runAction])
+        void runAction(
+          `archive:${item.name}`,
+          { action: 'skill.archive', name: item.name },
+          result => actionNotice(t, 'notice.archived', { name: item.name }, result),
+        )
+      }, [dialog, runAction, t])
 
       const confirmDelete = useCallback((typed) => {
         if (dialog === null || dialog.kind !== 'delete') return
@@ -2570,14 +2606,17 @@ window.__ModuleLoader__.load({
         void runAction(
           `delete:${item.name}`,
           { action: 'skill.delete', archivePath: item.archivePath, confirmName: typed },
-          'notice.deleted',
-          { name: item.name },
+          result => actionNotice(t, 'notice.deleted', { name: item.name }, result),
         )
-      }, [dialog, runAction])
+      }, [dialog, runAction, t])
 
       const restore = useCallback((item) => {
-        void runAction(`restore:${item.name}`, { action: 'skill.restore', archivePath: item.archivePath }, 'notice.restored', { name: item.name })
-      }, [runAction])
+        void runAction(
+          `restore:${item.name}`,
+          { action: 'skill.restore', archivePath: item.archivePath },
+          result => actionNotice(t, 'notice.restored', { name: item.name }, result),
+        )
+      }, [runAction, t])
 
       const closeContent = useCallback(() => {
         setDialogError(null)
@@ -3569,6 +3608,7 @@ html[data-platform='darwin'] .skm-page{padding-top:calc(24px + var(--dsh-frame-t
         SkillContentDialog,
         SkillContentActions,
         commitErrorText,
+        actionNotice,
         renderSkillMarkdown,
         slashCommandFor,
         copyTextToClipboard,

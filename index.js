@@ -1100,6 +1100,7 @@ function normalizeArchiveRecord(raw) {
   if (archivePath === '' || root === '' || !isAbsolute(archivePath)) return undefined
   const kind = raw.kind === 'bundle' ? 'bundle' : (raw.kind === 'flat' ? 'flat' : undefined)
   if (kind === undefined) return undefined
+  const readme = normalizeReadmePlacement(raw.readme)
   return {
     id: typeof raw.id === 'string' && raw.id !== '' ? raw.id : randomUUID(),
     name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : basename(archivePath),
@@ -1122,6 +1123,7 @@ function normalizeArchiveRecord(raw) {
     archivedAt: Number.isSafeInteger(raw.archivedAt) && raw.archivedAt > 0 ? raw.archivedAt : 0,
     mtimeMs: Number.isSafeInteger(raw.mtimeMs) && raw.mtimeMs > 0 ? raw.mtimeMs : 0,
     size: Number.isSafeInteger(raw.size) && raw.size >= 0 ? raw.size : 0,
+    ...(readme !== undefined ? { readme } : {}),
   }
 }
 
@@ -2377,6 +2379,427 @@ function uniqueArchiveName(name, attempt) {
   return `${name}${suffix}`
 }
 
+/* ------------------------------------------------------------------------- */
+/* skill-root README sync                                                    */
+/*                                                                           */
+/* A skill root may carry a README with a `## 技能一览` section: a summary    */
+/* line with enabled/archived counts, one markdown table per curated group,  */
+/* and a `### 停用技能` paragraph listing archived names. Archive, restore and */
+/* delete keep that list in sync without touching any other prose.           */
+/* ------------------------------------------------------------------------- */
+
+const README_ENABLED_HEADING_RE = /^##\s+技能一览/
+const README_ARCHIVED_HEADING_RE = /^###\s*停用技能/
+const README_SKILL_ROW_RE = /^\|\s*`([^`]+)`\s*\|/
+const README_ARCHIVED_LINE_RE = /（\d{4}-\d{2}-\d{2}：\d+\s*个）/
+
+/** Local calendar day used in the README snapshot notes. */
+function localDateStamp(now = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+/** Placement of a README table row, kept on the archive record for restore. */
+function normalizeReadmePlacement(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const section = typeof raw.section === 'string' ? raw.section.trim() : ''
+  const row = typeof raw.row === 'string' ? raw.row : ''
+  if (section === '' || row === '' || !Number.isInteger(raw.sectionIndex) || raw.sectionIndex < 0
+    || !Number.isInteger(raw.rowIndex) || raw.rowIndex < 0) return undefined
+  return { section, sectionIndex: raw.sectionIndex, rowIndex: raw.rowIndex, row }
+}
+
+function looksLikeArchivedListLine(line) {
+  const match = README_ARCHIVED_LINE_RE.exec(line)
+  if (match !== null) return line.slice(match.index + match[0].length).trim() === '。'
+  return /^`[^`]+`(?:、`[^`]+`)*。?$/.test(line.trim())
+}
+
+function parseArchivedNames(line) {
+  const match = README_ARCHIVED_LINE_RE.exec(line)
+  const head = match === null ? line : line.slice(0, match.index)
+  return [...head.matchAll(/`([^`]+)`/g)]
+    .map(found => found[1])
+    .filter(name => name !== '' && !name.includes('/'))
+}
+
+function archivedListLine(names, date) {
+  const list = names.map(name => `\`${name}\``).join('、')
+  return `${list}（${date}：${names.length} 个）。`
+}
+
+/** Locate the managed parts of a skill README (line indices in normalized LF text). */
+function splitSkillsReadme(lines) {
+  const h2 = lines.findIndex(line => README_ENABLED_HEADING_RE.test(line))
+  if (h2 === -1) return undefined
+  let h2End = lines.findIndex((line, index) => index > h2 && /^##\s+/.test(line))
+  if (h2End === -1) h2End = lines.length
+  const archHeading = lines.findIndex((line, index) => index > h2 && index < h2End && README_ARCHIVED_HEADING_RE.test(line))
+  const enabledEnd = archHeading === -1 ? h2End : archHeading
+  const starts = []
+  for (let index = h2 + 1; index < enabledEnd; index += 1) {
+    const heading = /^###\s+(.+?)\s*$/.exec(lines[index])
+    if (heading !== null) starts.push({ title: heading[1], headingIndex: index })
+  }
+  const sections = starts.map((entry, position) => {
+    const nextIndex = position + 1 < starts.length ? starts[position + 1].headingIndex : enabledEnd
+    const rows = []
+    for (let index = entry.headingIndex + 1; index < nextIndex; index += 1) {
+      const row = README_SKILL_ROW_RE.exec(lines[index])
+      if (row !== null) rows.push({ name: row[1], index, line: lines[index] })
+    }
+    return { title: entry.title, headingIndex: entry.headingIndex, nextIndex, rows }
+  })
+  let archivedLine = -1
+  if (archHeading !== -1) {
+    for (let index = archHeading + 1; index < h2End; index += 1) {
+      if (lines[index].trim() === '') continue
+      if (looksLikeArchivedListLine(lines[index])) archivedLine = index
+      break
+    }
+  }
+  return {
+    h2,
+    h2End,
+    archHeading,
+    enabledEnd,
+    sections,
+    archivedLine,
+    archivedNames: archivedLine === -1 ? [] : parseArchivedNames(lines[archivedLine]),
+  }
+}
+
+/** Index just before the trailing blank lines / `---` separator of a region. */
+function readmeInsertionIndexBefore(lines, boundary, floor) {
+  let at = boundary
+  while (at > floor && (lines[at - 1].trim() === '' || lines[at - 1].trim() === '---')) at -= 1
+  return at
+}
+
+/** A new `### <section>` block with blank-line separation from its neighbours. */
+function readmeSectionBlock(lines, at, title, rowLine) {
+  const block = [`### ${title}`, '', '| 技能 | 用途 |', '|---|---|', rowLine]
+  if (at > 0 && lines[at - 1].trim() !== '') block.unshift('')
+  if (at >= lines.length || lines[at].trim() !== '') block.push('')
+  return block
+}
+
+/** Write the archived-names paragraph (or create the section when absent). */
+function writeReadmeArchivedList(lines, state, names, date) {
+  const line = archivedListLine(names, date)
+  if (state.archHeading !== -1) {
+    if (state.archivedLine !== -1) {
+      const changed = lines[state.archivedLine] !== line
+      lines[state.archivedLine] = line
+      return changed
+    }
+    let at = state.archHeading + 1
+    while (at < state.h2End && lines[at].trim() === '') at += 1
+    if (at === state.archHeading + 1) lines.splice(at, 0, '', line)
+    else lines.splice(at, 0, line)
+    return true
+  }
+  const at = readmeInsertionIndexBefore(lines, state.h2End, state.h2 + 1)
+  const block = ['', '### 停用技能（`_archived/`，不加载）', '', line]
+  if (at < lines.length && lines[at].trim() !== '') block.push('')
+  lines.splice(at, 0, ...block)
+  return true
+}
+
+function updateReadmeCounts(lines, enabled, archived) {
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (/^>\s*\*\*/.test(line) && line.includes('个本地技能') && line.includes('个停用技能')) {
+      lines[index] = line
+        .replace(/启用\s*\d+\s*个本地技能/, `启用 ${enabled} 个本地技能`)
+        .replace(/另有\s*\d+\s*个停用技能/, `另有 ${archived} 个停用技能`)
+    }
+    if (README_ENABLED_HEADING_RE.test(line)) {
+      lines[index] = line.replace(/启用\s*\d+\s*个/, `启用 ${enabled} 个`)
+    }
+  }
+}
+
+function readmeCellText(value) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|')
+  if (text === '') return '—'
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text
+}
+
+/** The table row a restored skill gets: the original row, else one from its description. */
+function readmeRowLineFor(name, placement, description) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (placement !== undefined && placement !== null
+    && typeof placement.section === 'string' && placement.section.trim() !== ''
+    && typeof placement.row === 'string' && new RegExp(`^\\|\\s*\`${escaped}\`\\s*\\|`).test(placement.row)) {
+    return {
+      section: placement.section.trim(),
+      rowIndex: Number.isInteger(placement.rowIndex) && placement.rowIndex > 0 ? placement.rowIndex : 0,
+      sectionIndex: Number.isInteger(placement.sectionIndex) && placement.sectionIndex >= 0 ? placement.sectionIndex : undefined,
+      row: placement.row,
+    }
+  }
+  return { section: '其他', rowIndex: Number.MAX_SAFE_INTEGER, sectionIndex: undefined, row: `| \`${name}\` | ${readmeCellText(description)} |` }
+}
+
+/**
+ * Update one skill root's README for an archive / restore / delete change.
+ * Returns the new text plus the enabled/archived counts; untouched prose,
+ * line endings and encoding markers are preserved.
+ */
+function updateSkillsReadme(text, change) {
+  const kind = change?.kind
+  const name = typeof change?.name === 'string' ? change.name.trim() : ''
+  if ((kind !== 'archive' && kind !== 'restore' && kind !== 'delete') || name === '') {
+    return { text: typeof text === 'string' ? text : '', changed: false, reason: 'unmanaged' }
+  }
+  const date = typeof change.date === 'string' && change.date !== '' ? change.date : localDateStamp()
+  const source = typeof text === 'string' ? text : ''
+  const bom = source.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const eol = source.includes('\r\n') ? '\r\n' : '\n'
+  const lines = source.slice(bom.length).replace(/\r\n/g, '\n').split('\n')
+  const state = splitSkillsReadme(lines)
+  if (state === undefined) return { text: source, changed: false, reason: 'unmanaged' }
+  let enabled = state.sections.reduce((total, section) => total + section.rows.length, 0)
+  let archived = state.archivedNames.length
+  let changed = false
+  let placement
+
+  if (kind === 'archive') {
+    // Find the row before touching the archived list; those edits always land
+    // after the enabled area, so the row indices stay valid.
+    let found
+    for (let sectionIndex = 0; sectionIndex < state.sections.length && found === undefined; sectionIndex += 1) {
+      const section = state.sections[sectionIndex]
+      const rowIndex = section.rows.findIndex(row => row.name === name)
+      if (rowIndex !== -1) found = { section, sectionIndex, rowIndex, row: section.rows[rowIndex] }
+    }
+    const nextNames = state.archivedNames.includes(name)
+      ? state.archivedNames
+      : [...state.archivedNames, name].sort((a, b) => a.localeCompare(b))
+    if (writeReadmeArchivedList(lines, state, nextNames, date)) changed = true
+    archived = nextNames.length
+    if (found !== undefined) {
+      placement = {
+        section: found.section.title,
+        sectionIndex: found.sectionIndex,
+        rowIndex: found.rowIndex,
+        row: found.row.line,
+      }
+      if (found.section.rows.length === 1) {
+        let last = found.section.headingIndex
+        for (let index = found.section.headingIndex; index < found.section.nextIndex; index += 1) {
+          if (lines[index] !== undefined && lines[index].trim() !== '') last = index
+        }
+        lines.splice(found.section.headingIndex, last - found.section.headingIndex + 1)
+        const at = found.section.headingIndex
+        if (at > 0 && lines[at - 1] === '' && lines[at] === '') lines.splice(at, 1)
+      } else {
+        lines.splice(found.row.index, 1)
+      }
+      enabled -= 1
+      changed = true
+    }
+  } else if (kind === 'restore') {
+    if (state.archivedNames.includes(name)) {
+      const nextNames = state.archivedNames.filter(entry => entry !== name)
+      writeReadmeArchivedList(lines, state, nextNames, date)
+      archived = nextNames.length
+      changed = true
+    } else {
+      archived = state.archivedNames.length
+    }
+    const existing = state.sections.some(section => section.rows.some(row => row.name === name))
+    if (!existing) {
+      const plan = readmeRowLineFor(name, change.placement, change.description)
+      const target = state.sections.find(section => section.title === plan.section)
+      if (target !== undefined) {
+        if (target.rows.length > 0) {
+          const index = Number.isInteger(plan.rowIndex) && plan.rowIndex < target.rows.length
+            ? plan.rowIndex
+            : target.rows.length
+          const insertAt = index < target.rows.length ? target.rows[index].index : target.rows[target.rows.length - 1].index + 1
+          lines.splice(insertAt, 0, plan.row)
+        } else {
+          let lastTable = -1
+          for (let index = target.headingIndex + 1; index < target.nextIndex; index += 1) {
+            if ((lines[index] ?? '').trim().startsWith('|')) lastTable = index
+          }
+          if (lastTable !== -1) lines.splice(lastTable + 1, 0, plan.row)
+          else lines.splice(target.headingIndex + 1, 0, '', '| 技能 | 用途 |', '|---|---|', plan.row)
+        }
+      } else {
+        let boundary = state.archHeading !== -1 ? state.archHeading : state.h2End
+        if (plan.sectionIndex !== undefined && plan.sectionIndex < state.sections.length) {
+          boundary = state.sections[plan.sectionIndex].headingIndex
+        }
+        const at = readmeInsertionIndexBefore(lines, boundary, state.h2 + 1)
+        lines.splice(at, 0, ...readmeSectionBlock(lines, at, plan.section, plan.row))
+      }
+      enabled += 1
+      changed = true
+    }
+  } else if (kind === 'delete') {
+    if (state.archivedNames.includes(name)) {
+      const nextNames = state.archivedNames.filter(entry => entry !== name)
+      writeReadmeArchivedList(lines, state, nextNames, date)
+      archived = nextNames.length
+      changed = true
+    }
+  }
+
+  if (!changed) {
+    return { text: source, changed: false, reason: 'unchanged', placement, enabled, archived }
+  }
+  updateReadmeCounts(lines, enabled, archived)
+  return {
+    text: bom + lines.join('\n').replace(/\n/g, eol),
+    changed: true,
+    placement,
+    enabled,
+    archived,
+  }
+}
+
+/**
+ * Commit one archive / restore / permanent-delete change (the moved paths and
+ * the README update) to the Git repository that contains the skill root. Only
+ * these paths are staged, so unrelated pending changes stay untouched.
+ * Failures are reported in the result instead of undoing the completed change.
+ */
+async function commitSkillRootChange(config, options) {
+  const { kind, skillRoot, fromPath, toPath, readmePath, name, readmeUpdated } = options
+  const labels = { archive: '归档技能', restore: '恢复技能', delete: '彻底删除技能' }
+  const label = labels[kind] ?? '更新技能'
+  const ignoredMessage = kind === 'restore' ? '恢复目标被 .gitignore 忽略' : '归档目录被 .gitignore 忽略'
+  const git = await resolveCommitGitBinary(config)
+  const top = await runCommitGit(git, ['-C', skillRoot, 'rev-parse', '--show-toplevel'], skillRoot)
+  if (!top.ok) {
+    if (top.spawnError) return { committed: false, reason: 'unavailable', error: gitCommitDetail(top) || git }
+    return { committed: false, reason: 'not-a-repo' }
+  }
+  const topLine = top.stdout.trim().split(/\r?\n/)[0] ?? ''
+  const repoRoot = topLine === '' ? '' : resolve(topLine)
+  if (repoRoot === '') return { committed: false, reason: 'not-a-repo' }
+  const relOf = (path) => {
+    const rel = relative(repoRoot, path).split('\\').join('/')
+    if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return ''
+    if (pathKey(resolve(repoRoot, rel)) !== pathKey(path)) return ''
+    return rel
+  }
+  const fromRel = fromPath === undefined || fromPath === null || fromPath === '' ? '' : relOf(fromPath)
+  const toRel = toPath === undefined || toPath === null || toPath === '' ? '' : relOf(toPath)
+  const candidates = [fromRel, toRel].filter((rel, index, list) => rel !== '' && list.indexOf(rel) === index)
+  const readmeRel = readmePath !== undefined && readmePath !== null && readmePath !== '' ? relOf(readmePath) : ''
+  if (readmeUpdated === true && readmeRel !== '' && !candidates.includes(readmeRel)) candidates.push(readmeRel)
+  if (candidates.length === 0) return { committed: false, reason: 'outside-repo', repoRoot }
+  const inRepo = (args) => runCommitGit(git, ['-C', repoRoot, ...args], skillRoot)
+
+  // Keep only paths that exist on disk or are still in the index. A moved-away
+  // path that was never tracked (for example a skill restored uncommitted and
+  // archived again) would otherwise make `git add` fail as an unmatched pathspec.
+  const paths = []
+  for (const rel of candidates) {
+    const info = await statSafe(resolve(repoRoot, rel))
+    if (info !== undefined) {
+      paths.push(rel)
+      continue
+    }
+    const tracked = await inRepo(['ls-files', '--', rel])
+    if (tracked.ok && tracked.stdout.trim() !== '') paths.push(rel)
+  }
+  if (paths.length === 0) return { committed: false, reason: 'outside-repo', repoRoot }
+
+  // If the destination is ignored, refuse to record a half move (source removed
+  // from the index, destination untracked) and leave everything for the user.
+  if (kind !== 'delete' && toRel !== '' && toRel !== fromRel) {
+    const ignored = await inRepo(['check-ignore', '--quiet', '--', toRel])
+    if (ignored.ok) return { committed: false, reason: 'ignored', error: ignoredMessage, repoRoot, files: paths }
+    if (ignored.code !== 1) return { committed: false, reason: 'failed', error: gitCommitDetail(ignored) || 'git check-ignore failed', repoRoot, files: paths }
+  }
+
+  const added = await inRepo(['add', '-A', '--', ...paths])
+  if (!added.ok) {
+    if (isIgnoredPathError(added)) return { committed: false, reason: 'ignored', error: ignoredMessage, repoRoot, files: paths }
+    return {
+      committed: false,
+      reason: added.spawnError ? 'unavailable' : 'failed',
+      error: gitCommitDetail(added) || 'git add failed',
+      repoRoot,
+      files: paths,
+    }
+  }
+  const status = await inRepo(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all', '--', ...paths])
+  if (!status.ok) return { committed: false, reason: 'failed', error: gitCommitDetail(status) || 'git status failed', repoRoot, files: paths }
+  const changes = status.stdout.split(/\r?\n/).filter(line => line !== '')
+  if (changes.length === 0) return { committed: false, reason: 'clean', repoRoot, files: paths }
+  if (changes.some(line => /^(DD|AU|UD|UA|DU|AA|UU) /.test(line))) {
+    return { committed: false, reason: 'unmerged', error: '变更涉及的路径有未解决的合并冲突', repoRoot, files: paths }
+  }
+  const message = `chore: ${label} ${name}${readmeUpdated === true ? '（同步 README 清单）' : ''}`
+  const committed = await inRepo(['commit', '-m', message, '--', ...paths])
+  if (!committed.ok) {
+    if (isIgnoredPathError(committed)) return { committed: false, reason: 'ignored', error: ignoredMessage, repoRoot, files: paths }
+    return {
+      committed: false,
+      reason: committed.spawnError ? 'unavailable' : 'failed',
+      error: gitCommitDetail(committed) || 'git commit failed',
+      repoRoot,
+      files: paths,
+    }
+  }
+  const head = await inRepo(['rev-parse', '--short', 'HEAD'])
+  return {
+    committed: true,
+    reason: 'committed',
+    hash: head.ok ? head.stdout.trim() : '',
+    message,
+    repoRoot,
+    files: paths,
+  }
+}
+
+/** commitSkillRootChange that never throws: errors become a failed git status. */
+async function autoCommitSkillRootChange(config, options) {
+  try {
+    return await commitSkillRootChange(config, options)
+  } catch (error) {
+    return {
+      committed: false,
+      reason: 'failed',
+      error: clip(error instanceof Error ? error.message : String(error), 200),
+    }
+  }
+}
+
+/** Read, update and atomically write `<root>/README.md`; failures never throw. */
+async function syncSkillReadme(root, change) {
+  const readmePath = join(root, 'README.md')
+  let text
+  try {
+    text = await readFile(readmePath, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { updated: false, reason: 'missing' }
+    return { updated: false, path: readmePath, reason: 'error', error: clip(error instanceof Error ? error.message : String(error), 200) }
+  }
+  const update = updateSkillsReadme(text, change)
+  if (!update.changed) {
+    return { updated: false, path: readmePath, reason: update.reason ?? 'unchanged', placement: update.placement }
+  }
+  try {
+    await writeFileTextAtomic(readmePath, update.text)
+  } catch (error) {
+    return { updated: false, path: readmePath, reason: 'error', error: clip(error instanceof Error ? error.message : String(error), 200) }
+  }
+  return {
+    updated: true,
+    path: readmePath,
+    enabled: update.enabled,
+    archived: update.archived,
+    placement: update.placement,
+  }
+}
+
 /**
  * Archive one skill: validate it against a fresh catalog, then move only its
  * own directory (bundle) or flat file into `<root>/_archived/`.
@@ -2436,6 +2859,13 @@ async function actionArchive(ctx, config, state, body) {
     ? await directorySize(target)
     : (await statSafe(target))?.size ?? info.size
 
+  // Keep the skill root's README list in sync and remember where the row was
+  // so a later restore can put the same row back in place.
+  const readmeSync = await syncSkillReadme(layout.root, { kind: 'archive', name: skillName })
+  const readme = { ...readmeSync }
+  delete readme.placement
+  const placement = readmeSync.placement
+
   state.archive = state.archive.filter(record => pathKey(record.archivePath) !== pathKey(target))
   state.archive.push({
     id: randomUUID(),
@@ -2453,14 +2883,26 @@ async function actionArchive(ctx, config, state, body) {
     archivedAt: Date.now(),
     mtimeMs: Math.round(info.mtimeMs),
     size,
+    ...(placement !== undefined ? { readme: placement } : {}),
   })
   rememberRoot(state, layout.root, summary.source)
   const saved = await saveState(state)
+  const git = await autoCommitSkillRootChange(config, {
+    kind: 'archive',
+    skillRoot: layout.root,
+    fromPath: entryPath,
+    toPath: target,
+    readmePath: readme.path ?? '',
+    name: skillName,
+    readmeUpdated: readme.updated === true,
+  })
   return {
     name: skillName,
     archivePath: target,
     restoredTo: null,
     stateFile: saved,
+    readme,
+    git,
     note: 'the skill is no longer discovered; the session catalog refreshes on the next model step',
   }
 }
@@ -2480,7 +2922,7 @@ function findArchiveRecord(state, body) {
   return record
 }
 
-async function actionRestore(state, body) {
+async function actionRestore(state, body, config) {
   const record = findArchiveRecord(state, body)
   const archivedInfo = await lstatSafe(record.archivePath)
   if (archivedInfo === undefined) {
@@ -2501,10 +2943,27 @@ async function actionRestore(state, body) {
   }
   state.archive = state.archive.filter(entry => entry.id !== record.id)
   const saved = await saveState(state)
-  return { name: record.name, restoredTo: restoreTo, stateFile: saved }
+  const readmeSync = await syncSkillReadme(record.root, {
+    kind: 'restore',
+    name: record.name,
+    placement: record.readme,
+    description: record.description,
+  })
+  const readme = { ...readmeSync }
+  delete readme.placement
+  const git = await autoCommitSkillRootChange(config, {
+    kind: 'restore',
+    skillRoot: record.root,
+    fromPath: record.archivePath,
+    toPath: restoreTo,
+    readmePath: readme.path ?? '',
+    name: record.name,
+    readmeUpdated: readme.updated === true,
+  })
+  return { name: record.name, restoredTo: restoreTo, stateFile: saved, readme, git }
 }
 
-async function actionDelete(state, body) {
+async function actionDelete(state, body, config) {
   const record = findArchiveRecord(state, body)
   const confirm = typeof body.confirmName === 'string' ? body.confirmName.trim() : ''
   if (confirm !== record.name) {
@@ -2525,7 +2984,17 @@ async function actionDelete(state, body) {
   const prunedLinks = removed ? await pruneDanglingLinks(record.linkedFrom ?? []) : []
   state.archive = state.archive.filter(entry => entry.id !== record.id)
   const saved = await saveState(state)
-  return { name: record.name, removed, prunedLinks, stateFile: saved }
+  const readme = await syncSkillReadme(record.root, { kind: 'delete', name: record.name })
+  const git = await autoCommitSkillRootChange(config, {
+    kind: 'delete',
+    skillRoot: record.root,
+    fromPath: record.archivePath,
+    toPath: undefined,
+    readmePath: readme.path ?? '',
+    name: record.name,
+    readmeUpdated: readme.updated === true,
+  })
+  return { name: record.name, removed, prunedLinks, stateFile: saved, readme, git }
 }
 
 /** Total size of a bundled skill directory, bounded so a huge tree cannot stall a request. */
@@ -2563,8 +3032,8 @@ async function handleAction(ctx, config, state, stats, request, serialize) {
     let result
     await serialize(async () => {
       if (action === 'skill.archive') result = await actionArchive(ctx, config, state, body)
-      else if (action === 'skill.restore') result = await actionRestore(state, body)
-      else if (action === 'skill.delete') result = await actionDelete(state, body)
+      else if (action === 'skill.restore') result = await actionRestore(state, body, config)
+      else if (action === 'skill.delete') result = await actionDelete(state, body, config)
       else if (action === 'category.create') result = actionCategoryCreate(state, body)
       else if (action === 'category.rename') result = actionCategoryRename(state, body)
       else if (action === 'category.delete') result = actionCategoryDelete(state, body)
@@ -3161,6 +3630,13 @@ export const __test = {
   streamClassification,
   describeAi,
   assignmentFor,
+  localDateStamp,
+  normalizeReadmePlacement,
+  splitSkillsReadme,
+  updateSkillsReadme,
+  commitSkillRootChange,
+  autoCommitSkillRootChange,
+  syncSkillReadme,
   CONTENT_ROUTE,
   MAX_CONTENT_BYTES,
   hashText,

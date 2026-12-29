@@ -74,6 +74,10 @@ const {
   resolveCommitGitBinary,
   gitCommitDetail,
   commitSkillFile,
+  updateSkillsReadme,
+  splitSkillsReadme,
+  normalizeReadmePlacement,
+  localDateStamp,
 } = __test
 
 /* ------------------------------------------------------------------------- */
@@ -500,8 +504,11 @@ test('buildSkillHistory follows a catalog skill and the archive fallback', async
   assert.equal(archived.archived, true)
   assert.ok(archived.fs.files.length >= 1)
   assert.ok(archived.git !== null)
-  assert.ok(archived.git.dirty.total >= 1)
-  assert.ok(archived.git.dirty.files.some(file => file.status.includes('D')))
+  // Archiving auto-commits the move into the skill root's repository.
+  assert.equal(archived.git.dirty.total, 0)
+  const committedFiles = gitRun(repo, ['show', '--no-renames', '--name-status', '--format=', 'HEAD'])
+  assert.match(committedFiles, /D\tdemo-skill\/SKILL\.md/)
+  assert.match(committedFiles, /A\t_archived\/demo-skill\/SKILL\.md/)
 })
 
 test('buildSkillHistory skips git for a bundled skill and rejects unknown names', async () => {
@@ -888,6 +895,8 @@ test('archive moves the bundle into _archived, restore puts it back, delete remo
   const archivedResult = await actionArchive(ctx, config, state, { name: 'demo-skill' })
   assert.equal(state.archive.length, 1)
   assert.equal(archivedResult.archivePath, join(root, '_archived', 'demo-skill'))
+  assert.equal(archivedResult.readme.reason, 'missing')
+  assert.equal(archivedResult.git.reason, 'not-a-repo')
   assert.equal(existsSync(dir), false)
   assert.equal(existsSync(join(root, '_archived', 'demo-skill', 'SKILL.md')), true)
   assert.equal(existsSync(join(root, '_archived', 'demo-skill', 'references', 'note.md')), true)
@@ -1589,4 +1598,287 @@ test('commit reports unresolved merge conflicts and resolves the git binary from
   }
   assert.equal(GIT_COMMIT_TIMEOUT_MS, 60000)
   assert.equal(gitCommitDetail({ stderr: 'hint: ignore me\nfatal: boom happened\n', stdout: '', spawnError: null, failure: '' }), 'boom happened')
+})
+
+/* ------------------------------------------------------------------------- */
+/* skill-root README sync + archive auto-commit                              */
+/* ------------------------------------------------------------------------- */
+
+function readmeFixture() {
+  return [
+    '# 技能库',
+    '',
+    '> **启用 3 个本地技能；另有 1 个停用技能在 `_archived/`，不参与加载。**',
+    '',
+    '## 技能一览（启用 3 个）',
+    '',
+    '### 唯一分区',
+    '',
+    '| 技能 | 用途 |',
+    '|---|---|',
+    '| `solo` | Solo 用途 |',
+    '',
+    '### 数值',
+    '',
+    '| 技能 | 用途 |',
+    '|---|---|',
+    '| `alpha` | Alpha 用途 |',
+    '| `beta` | Beta 用途 |',
+    '',
+    '### 停用技能（`_archived/`，不加载）',
+    '',
+    '`old-one`（2026-12-29：1 个）。',
+    '`old-one` 的说明保留。',
+    '',
+    '---',
+    '',
+    '## 其他',
+    '',
+    '不要动这里。',
+    '',
+  ].join('\r\n')
+}
+
+test('README sync: archive, restore and delete keep the managed skill list in sync', () => {
+  const fixture = readmeFixture()
+  const parsed = splitSkillsReadme(fixture.replace(/\r\n/g, '\n').split('\n'))
+  assert.deepEqual(parsed.sections.map(section => section.title), ['唯一分区', '数值'])
+  assert.deepEqual(parsed.sections.map(section => section.rows.length), [1, 2])
+  assert.deepEqual(parsed.archivedNames, ['old-one'])
+
+  const archived = updateSkillsReadme(fixture, { kind: 'archive', name: 'alpha', date: '2026-12-29' })
+  assert.equal(archived.changed, true)
+  assert.equal(archived.enabled, 2)
+  assert.equal(archived.archived, 2)
+  assert.deepEqual(archived.placement, {
+    section: '数值',
+    sectionIndex: 1,
+    rowIndex: 0,
+    row: '| `alpha` | Alpha 用途 |',
+  })
+  assert.equal(archived.text.replace(/\r\n/g, '').includes('\n'), false, 'CRLF line endings are preserved')
+  assert.ok(archived.text.includes('启用 2 个本地技能；另有 2 个停用技能'))
+  assert.ok(archived.text.includes('## 技能一览（启用 2 个）'))
+  assert.ok(archived.text.includes('`alpha`、`old-one`（2026-12-29：2 个）。'))
+  assert.ok(archived.text.includes('| `beta` | Beta 用途 |'))
+  assert.ok(!archived.text.includes('| `alpha` | Alpha 用途 |'))
+  assert.ok(archived.text.includes('`old-one` 的说明保留。'))
+  assert.ok(archived.text.includes('不要动这里。'))
+
+  const restored = updateSkillsReadme(archived.text, {
+    kind: 'restore', name: 'alpha', placement: archived.placement, date: '2026-12-29',
+  })
+  assert.equal(restored.changed, true)
+  assert.equal(restored.enabled, 3)
+  assert.equal(restored.archived, 1)
+  assert.equal(restored.text, fixture, 'archive → restore round-trips byte for byte')
+
+  // A section that loses its only row disappears; restore recreates it in place.
+  const soloArchived = updateSkillsReadme(fixture, { kind: 'archive', name: 'solo', date: '2026-12-29' })
+  assert.equal(soloArchived.enabled, 2)
+  assert.equal(soloArchived.placement.section, '唯一分区')
+  assert.ok(!soloArchived.text.includes('### 唯一分区'))
+  assert.ok(!soloArchived.text.includes('| `solo` |'))
+  assert.ok(soloArchived.text.includes('### 数值'))
+  const soloRestored = updateSkillsReadme(soloArchived.text, {
+    kind: 'restore', name: 'solo', placement: soloArchived.placement, date: '2026-12-29',
+  })
+  assert.equal(soloRestored.text, fixture, 'an emptied section is recreated at its original position')
+
+  const deleted = updateSkillsReadme(fixture, { kind: 'delete', name: 'old-one', date: '2026-12-29' })
+  assert.equal(deleted.changed, true)
+  assert.equal(deleted.enabled, 3)
+  assert.equal(deleted.archived, 0)
+  assert.ok(deleted.text.includes('启用 3 个本地技能；另有 0 个停用技能'))
+  assert.ok(deleted.text.includes('（2026-12-29：0 个）。'))
+  assert.ok(deleted.text.includes('`old-one` 的说明保留。'))
+
+  // Restoring a skill without a saved row and placement falls back to its description.
+  const fallback = updateSkillsReadme(
+    fixture.replace(/\r\n/g, '\n').replace('`old-one`（2026-12-29：1 个）。', '`old-one`、`restored-skill`（2026-12-29：2 个）。'),
+    { kind: 'restore', name: 'restored-skill', description: '一个 | 新技能', date: '2026-12-30' },
+  )
+  assert.equal(fallback.changed, true)
+  assert.equal(fallback.enabled, 4)
+  assert.equal(fallback.archived, 1)
+  assert.ok(fallback.text.includes('### 其他'))
+  assert.ok(fallback.text.includes('| `restored-skill` | 一个 \\| 新技能 |'))
+  assert.ok(fallback.text.includes('启用 4 个本地技能；另有 1 个停用技能'))
+
+  const unmanaged = updateSkillsReadme('# 普通 README\n\n没有任何清单。\n', { kind: 'archive', name: 'x' })
+  assert.equal(unmanaged.changed, false)
+  assert.equal(unmanaged.reason, 'unmanaged')
+  assert.equal(unmanaged.text, '# 普通 README\n\n没有任何清单。\n')
+  assert.equal(localDateStamp(new Date(2026, 11, 29)), '2026-12-29')
+  assert.equal(normalizeReadmePlacement({ section: '数值', rowIndex: 0 }), undefined)
+})
+
+test('archive, restore and permanent delete auto-commit their README sync without touching unrelated changes', async () => {
+  const repo = await mkdtemp(join(scratch, 'archive-git-'))
+  initTestRepo(repo)
+  for (const name of ['alpha', 'beta']) {
+    const dir = join(repo, name)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name} 描述\n---\n\n# ${name}\n`, 'utf8')
+  }
+  const readme = [
+    '# 技能库',
+    '',
+    '> **启用 2 个本地技能；另有 1 个停用技能在 `_archived/`，不参与加载。**',
+    '',
+    '## 技能一览（启用 2 个）',
+    '',
+    '### 数值',
+    '',
+    '| 技能 | 用途 |',
+    '|---|---|',
+    '| `alpha` | Alpha 描述 |',
+    '| `beta` | Beta 描述 |',
+    '',
+    '### 停用技能（`_archived/`，不加载）',
+    '',
+    '`old-one`（2026-12-29：1 个）。',
+    '',
+    '---',
+    '',
+    '## 其他',
+    '',
+    '不要动这里。',
+    '',
+  ].join('\n')
+  await writeFile(join(repo, 'README.md'), readme, 'utf8')
+  await writeFile(join(repo, 'other-staged.txt'), 'base\n', 'utf8')
+  await writeFile(join(repo, 'other-unstaged.txt'), 'base\n', 'utf8')
+  repoGit(repo, ['add', '-A'])
+  repoGit(repo, ['commit', '-qm', 'base'])
+
+  // Unrelated pending work: one staged edit, one unstaged edit, one untracked file.
+  await writeFile(join(repo, 'other-staged.txt'), 'staged change\n', 'utf8')
+  repoGit(repo, ['add', 'other-staged.txt'])
+  await writeFile(join(repo, 'other-unstaged.txt'), 'unstaged change\n', 'utf8')
+  await writeFile(join(repo, 'pending.txt'), 'pending\n', 'utf8')
+
+  const summary = {
+    name: 'alpha',
+    description: 'Alpha 描述',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: join(repo, 'alpha', 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const config = normalizeConfig({})
+  const state = normalizeState(undefined)
+  state.roots.push({ path: repo, source: 'user-dsh' })
+
+  const result = await actionArchive(fakeContext(summary), config, state, { name: 'alpha' })
+  assert.equal(result.readme.updated, true)
+  assert.equal(result.readme.enabled, 1)
+  assert.equal(result.readme.archived, 2)
+  assert.equal(result.git.committed, true)
+  assert.match(result.git.hash, /^[0-9a-f]{7,}$/)
+  assert.equal(result.git.message, 'chore: 归档技能 alpha（同步 README 清单）')
+  assert.equal(existsSync(join(repo, 'alpha')), false)
+  assert.equal(existsSync(join(repo, '_archived', 'alpha', 'SKILL.md')), true)
+
+  // The placement survives state persistence, so restore can put the row back.
+  const reloaded = normalizeState(JSON.parse(JSON.stringify(state)))
+  assert.deepEqual(reloaded.archive[0].readme, {
+    section: '数值', sectionIndex: 0, rowIndex: 0, row: '| `alpha` | Alpha 描述 |',
+  })
+
+  assert.equal(gitRun(repo, ['log', '-1', '--format=%s']).trim(), 'chore: 归档技能 alpha（同步 README 清单）')
+  const changed = gitRun(repo, ['show', '--no-renames', '--name-status', '--format=', 'HEAD']).trim().split(/\r?\n/).map(line => line.split('\t'))
+  assert.ok(changed.some(([status, file]) => status === 'D' && file === 'alpha/SKILL.md'))
+  assert.ok(changed.some(([status, file]) => status === 'A' && file === '_archived/alpha/SKILL.md'))
+  assert.ok(changed.some(([status, file]) => status === 'M' && file === 'README.md'))
+  assert.ok(!changed.some(([, file]) => ['other-staged.txt', 'other-unstaged.txt', 'pending.txt'].includes(file)))
+  const status = gitRun(repo, ['status', '--porcelain=v1']).trim().split(/\r?\n/)
+  assert.ok(status.includes('M  other-staged.txt'), 'staged unrelated change stays staged')
+  assert.ok(status.includes(' M other-unstaged.txt'), 'unstaged unrelated change stays unstaged')
+  assert.ok(status.includes('?? pending.txt'), 'untracked unrelated file stays untracked')
+
+  const readmeAfterArchive = (await readFile(join(repo, 'README.md'), 'utf8')).replace(/\r\n/g, '\n')
+  assert.ok(readmeAfterArchive.includes('启用 1 个本地技能；另有 2 个停用技能'))
+  assert.ok(readmeAfterArchive.includes('| `beta` | Beta 描述 |'))
+  assert.ok(!readmeAfterArchive.includes('| `alpha` |'))
+  assert.ok(readmeAfterArchive.includes('`alpha`、`old-one`'))
+  assert.ok(readmeAfterArchive.includes('不要动这里。'))
+
+  const headBeforeRestore = gitRun(repo, ['rev-parse', 'HEAD']).trim()
+  const restored = await actionRestore(reloaded, { archivePath: result.archivePath }, config)
+  assert.equal(restored.readme.updated, true)
+  assert.equal(restored.readme.enabled, 2)
+  assert.equal(restored.readme.archived, 1)
+  assert.equal(existsSync(join(repo, 'alpha', 'SKILL.md')), true)
+  assert.equal(restored.git.committed, true, JSON.stringify(restored.git))
+  assert.match(restored.git.hash, /^[0-9a-f]{7,}$/)
+  assert.equal(restored.git.message, 'chore: 恢复技能 alpha（同步 README 清单）')
+  assert.notEqual(gitRun(repo, ['rev-parse', 'HEAD']).trim(), headBeforeRestore, 'restore auto-commits')
+  assert.equal(gitRun(repo, ['log', '-1', '--format=%s']).trim(), 'chore: 恢复技能 alpha（同步 README 清单）')
+  const restoredFiles = gitRun(repo, ['show', '--no-renames', '--name-status', '--format=', 'HEAD']).trim().split(/\r?\n/).map(line => line.split('\t'))
+  assert.ok(restoredFiles.some(([status, file]) => status === 'D' && file === '_archived/alpha/SKILL.md'))
+  assert.ok(restoredFiles.some(([status, file]) => status === 'A' && file === 'alpha/SKILL.md'))
+  assert.ok(restoredFiles.some(([status, file]) => status === 'M' && file === 'README.md'))
+  assert.ok(!restoredFiles.some(([, file]) => ['other-staged.txt', 'other-unstaged.txt', 'pending.txt'].includes(file)))
+  const readmeAfterRestore = (await readFile(join(repo, 'README.md'), 'utf8')).replace(/\r\n/g, '\n')
+  assert.ok(readmeAfterRestore.includes('启用 2 个本地技能；另有 1 个停用技能'))
+  const alphaRow = readmeAfterRestore.indexOf('| `alpha` |')
+  assert.ok(alphaRow !== -1)
+  assert.ok(alphaRow < readmeAfterRestore.indexOf('| `beta` |'), 'alpha returns above beta in the same table')
+  assert.ok(readmeAfterRestore.includes('| `alpha` | Alpha 描述 |'))
+  assert.ok(readmeAfterRestore.includes('`old-one`（') && !readmeAfterRestore.includes('`alpha`、`old-one`'))
+
+  // A second archive followed by permanent delete also drops the name from the archived list.
+  const secondArchive = await actionArchive(fakeContext(summary), config, reloaded, { name: 'alpha' })
+  assert.equal(secondArchive.git.committed, true, JSON.stringify(secondArchive.git))
+  assert.equal(secondArchive.git.message, 'chore: 归档技能 alpha（同步 README 清单）')
+  const headBeforeDelete = gitRun(repo, ['rev-parse', 'HEAD']).trim()
+  const deleted = await actionDelete(reloaded, { archivePath: secondArchive.archivePath, confirmName: 'alpha' }, config)
+  assert.equal(deleted.readme.updated, true)
+  assert.equal(deleted.readme.archived, 1)
+  assert.equal(deleted.git.committed, true, JSON.stringify(deleted.git))
+  assert.match(deleted.git.hash, /^[0-9a-f]{7,}$/)
+  assert.equal(deleted.git.message, 'chore: 彻底删除技能 alpha（同步 README 清单）')
+  assert.notEqual(gitRun(repo, ['rev-parse', 'HEAD']).trim(), headBeforeDelete, 'delete auto-commits')
+  assert.equal(gitRun(repo, ['log', '-1', '--format=%s']).trim(), 'chore: 彻底删除技能 alpha（同步 README 清单）')
+  const deletedFiles = gitRun(repo, ['show', '--no-renames', '--name-status', '--format=', 'HEAD']).trim().split(/\r?\n/).map(line => line.split('\t'))
+  assert.ok(deletedFiles.some(([status, file]) => status === 'D' && file === '_archived/alpha/SKILL.md'))
+  assert.ok(deletedFiles.some(([status, file]) => status === 'M' && file === 'README.md'))
+  assert.ok(!deletedFiles.some(([, file]) => ['other-staged.txt', 'other-unstaged.txt', 'pending.txt'].includes(file)))
+  const readmeAfterDelete = (await readFile(join(repo, 'README.md'), 'utf8')).replace(/\r\n/g, '\n')
+  assert.ok(!readmeAfterDelete.includes('`alpha`'))
+  assert.ok(readmeAfterDelete.includes('`old-one`（'))
+  assert.ok(readmeAfterDelete.includes('启用 1 个本地技能；另有 1 个停用技能'))
+  const finalStatus = gitRun(repo, ['status', '--porcelain=v1']).trim().split(/\r?\n/)
+  assert.ok(finalStatus.includes('M  other-staged.txt'))
+  assert.ok(finalStatus.includes(' M other-unstaged.txt'))
+  assert.ok(finalStatus.includes('?? pending.txt'))
+})
+
+test('archive skips the Git commit when the archive folder is ignored', async () => {
+  const repo = await mkdtemp(join(scratch, 'archive-git-ignored-'))
+  initTestRepo(repo)
+  const dir = join(repo, 'alpha')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: alpha\ndescription: Alpha\n---\n', 'utf8')
+  await writeFile(join(repo, '.gitignore'), '_archived/\n', 'utf8')
+  repoGit(repo, ['add', '-A'])
+  repoGit(repo, ['commit', '-qm', 'base'])
+  const headBefore = gitRun(repo, ['rev-parse', 'HEAD']).trim()
+  const summary = {
+    name: 'alpha',
+    description: 'Alpha',
+    source: 'user-dsh',
+    provider: 'filesystem',
+    path: join(dir, 'SKILL.md'),
+    invocation: { modelInvocable: true, userInvocable: true },
+  }
+  const state = normalizeState(undefined)
+  state.roots.push({ path: repo, source: 'user-dsh' })
+  const result = await actionArchive(fakeContext(summary), normalizeConfig({}), state, { name: 'alpha' })
+  assert.equal(result.git.committed, false)
+  assert.equal(result.git.reason, 'ignored')
+  assert.equal(existsSync(join(repo, '_archived', 'alpha', 'SKILL.md')), true)
+  assert.equal(gitRun(repo, ['rev-parse', 'HEAD']).trim(), headBefore)
+  assert.equal(gitRun(repo, ['diff', '--cached', '--name-only']).trim(), '')
 })
