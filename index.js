@@ -1872,11 +1872,29 @@ async function describeSourceInfo(state, summary, layout) {
   let kind = sourceKindOf(source)
   const provider = typeof summary.provider === 'string' ? summary.provider : ''
   if (layout === undefined) {
+    // Virtual skills have no instruction-file path, but runtime registrations
+    // may still carry a resourceBase directory (for example a plugin package
+    // in node_modules). Use it to name the real owner instead of a bare label.
+    const base = summary.resourceBase
+    const baseDir = base !== null && typeof base === 'object' && base.kind === 'directory'
+      && typeof base.path === 'string' && base.path !== ''
+      ? base.path
+      : ''
+    const packageName = packageNameFromPath(baseDir)
+    if (packageName !== '') {
+      return {
+        kind: 'plugin',
+        root: baseDir,
+        hint: packageName.split('/').pop(),
+        packageName,
+        linkedFrom: [],
+      }
+    }
     const named = provider !== '' && provider !== 'runtime'
     return {
       kind: named ? 'plugin' : 'bundled',
-      root: '',
-      hint: named ? provider : '',
+      root: baseDir,
+      hint: named ? provider : (baseDir === '' ? '' : rootHint(baseDir)),
       packageName: '',
       linkedFrom: [],
     }

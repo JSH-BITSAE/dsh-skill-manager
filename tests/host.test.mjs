@@ -601,6 +601,46 @@ test('source detail: a packaged preset skill is labeled by its package', async (
   assert.deepEqual(info.linkedFrom, [])
 })
 
+test('source detail: a virtual skill with a packaged resourceBase names its owning plugin', async () => {
+  const state = normalizeState(undefined)
+  const resourceDir = join(scratch, 'profile', 'node_modules', '@wxg-prc-cpg', 'browser-skill-dsh-plugin', 'skill')
+  const info = await describeSourceInfo(state, {
+    name: 'browser-skill',
+    source: 'bundled',
+    provider: 'runtime',
+    resourceBase: { kind: 'directory', path: resourceDir },
+  }, undefined)
+  assert.equal(info.kind, 'plugin')
+  assert.equal(info.hint, 'browser-skill-dsh-plugin')
+  assert.equal(info.packageName, '@wxg-prc-cpg/browser-skill-dsh-plugin')
+  assert.equal(info.root, resourceDir)
+  assert.deepEqual(info.linkedFrom, [])
+
+  // A runtime virtual skill without a packaged base still uses its directory name.
+  const plainDir = join(scratch, 'some-owner', 'skill-dir')
+  const plain = await describeSourceInfo(state, {
+    name: 'plain-skill', source: 'bundled', provider: 'runtime',
+    resourceBase: { kind: 'directory', path: plainDir },
+  }, undefined)
+  assert.equal(plain.kind, 'bundled')
+  assert.equal(plain.hint, 'skill-dir')
+  assert.equal(plain.root, plainDir)
+  assert.equal(plain.packageName, '')
+
+  // Explicit providers and bare runtime registrations keep their existing mapping.
+  const office = await describeSourceInfo(state, { name: 'office', source: 'bundled', provider: 'dsh-office' }, undefined)
+  assert.equal(office.kind, 'plugin')
+  assert.equal(office.hint, 'dsh-office')
+  const bare = await describeSourceInfo(state, { name: 'bare', source: 'bundled', provider: 'runtime' }, undefined)
+  assert.deepEqual(bare, { kind: 'bundled', root: '', hint: '', packageName: '', linkedFrom: [] })
+  // Non-directory resource bases do not invent a package.
+  const urlBase = await describeSourceInfo(state, {
+    name: 'remote', source: 'bundled', provider: 'runtime', resourceBase: { kind: 'url', url: 'https://example.com/skills/x' },
+  }, undefined)
+  assert.equal(urlBase.hint, '')
+  assert.equal(urlBase.packageName, '')
+})
+
 /* ------------------------------------------------------------------------- */
 /* editable categories + model-assisted reclassification                     */
 /* ------------------------------------------------------------------------- */
